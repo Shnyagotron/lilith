@@ -6,8 +6,10 @@ PREFIX = /usr/local
 MANDIR = $(PREFIX)/share/man
 DATADIR = $(PREFIX)/share
 
-WLR_INCS = `$(PKG_CONFIG) --cflags wlroots-0.19`
-WLR_LIBS = `$(PKG_CONFIG) --libs wlroots-0.19`
+WLR_INCS = -DXDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION=4 -DXDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION=5 `$(PKG_CONFIG) --cflags wlroots-0.20`
+WLR_LIBS = `$(PKG_CONFIG) --libs wlroots-0.20`
+
+CFLAGS ?= -O2 -march=core2
 
 XWAYLAND = -DXWAYLAND
 XLIBS = xcb xcb-icccm

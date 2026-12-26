@@ -146,7 +146,8 @@ typedef struct {
 	unsigned int ibw;
 	unsigned int obw;
 	uint32_t tags;
-	int isfloating, isurgent, isfullscreen, isfakefullscreen;
+	int isfloating, isurgent, isfullscreen, isfakefullscreen, ismaximized, span_mons;
+	int zoom_cropped, mon_clipped;
 	uint32_t resize;
 	int saved_cx, saved_cy;
 	int saved_cw, saved_ch;
@@ -159,6 +160,8 @@ typedef struct {
 	int opening;
 	int was_vis;
 	struct wlr_scene_tree *open_tree;
+	struct wlr_box last_clip;
+	int has_last_clip;
 } Client;
 
 typedef struct {
@@ -239,6 +242,7 @@ struct Monitor {
 	double zoom_anchor_fx, zoom_anchor_fy;
 	double zoom_anchor_lx, zoom_anchor_ly;
 	double zoom_anim_t;
+	uint64_t zoom_start_ms;
 	double zoom_start_scale;
 	double zoom_start_pan_x, zoom_start_pan_y;
 	int zoom_popups_dirty;
@@ -266,6 +270,8 @@ struct Monitor {
 	int bar_tagw[32];
 	int bar_statusx;
 	int bar_statusw;
+	int bar_themekeyx;
+	int bar_themekeyw;
 	struct wlr_buffer *bar_bufs[3];
 	int bar_buf_w, bar_buf_h;
 	void *bar_scratch;
@@ -377,8 +383,12 @@ static void destroykeyboardgroup(struct wl_listener *listener, void *data);
 static Monitor *dirtomon(enum wlr_direction dir);
 static void focusclient(Client *c, int lift);
 static void focusmon(const Arg *arg);
+static void focusmonidx(const Arg *arg);
+static void tagmonidx(const Arg *arg);
 static void focusstack(const Arg *arg);
 static void focusstackcenter(const Arg *arg);
+static void focusstackcenterzoom(const Arg *arg);
+static void centerwindowzoom(const Arg *arg);
 static void focusdir(const Arg *arg);
 static Client *focustop(Monitor *m);
 static void fullscreennotify(struct wl_listener *listener, void *data);
@@ -411,6 +421,7 @@ static void requestdecorationmode(struct wl_listener *listener, void *data);
 static void requeststartdrag(struct wl_listener *listener, void *data);
 static void requestmonstate(struct wl_listener *listener, void *data);
 static void resize(Client *c, struct wlr_box geo, int interact);
+static void client_apply_clip(Client *c, const struct wlr_box *clip);
 static void run(char *startup_cmd);
 static void setcursor(struct wl_listener *listener, void *data);
 static void setcursorshape(struct wl_listener *listener, void *data);
@@ -426,6 +437,7 @@ static void tag(const Arg *arg);
 static void tagmon(const Arg *arg);
 static void togglefullscreen(const Arg *arg);
 static void togglefakefullscreen(const Arg *arg);
+static void togglemaximizecanvas(const Arg *arg);
 static void snaptoposition(const Arg *arg);
 static void toggletag(const Arg *arg);
 static void togglebar(const Arg *arg);
@@ -464,6 +476,8 @@ static void zoom(const Arg *arg);
 static void zoomreset(const Arg *arg);
 static void zoomfit(const Arg *arg);
 static void zoom_apply(Monitor *m);
+static void zoom_start_mon(Monitor *m, double fx, double fy, double lx, double ly, double new_s);
+static void canvas_pan_mon(Monitor *m, int dx, int dy);
 static void zoom_update_scene_client(Client *c);
 static void zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data);
 static void zoom_frame(Monitor *m);
@@ -569,6 +583,7 @@ static unsigned int cursor_mode;
 static Client *grabc;
 static int grabcx, grabcy;
 static double resize_grab_world_x = 0.0;
+static uint64_t resize_last_ms = 0;
 static double resize_grab_world_y = 0.0;
 static int resize_snap_x_target = 0;
 static int resize_snap_y_target = 0;
@@ -587,6 +602,8 @@ static double canvas_pan_last_x = 0, canvas_pan_last_y = 0;
 static float canvas_pan_multiplier = 1.0f;
 static float canvas_pan_accum_x = 0.0f, canvas_pan_accum_y = 0.0f;
 static int spawnregion_active = 0;
+static Monitor *spawnregion_mon = NULL;
+static Monitor *cin_mon = NULL;
 static double spawnregion_x1 = 0, spawnregion_y1 = 0;
 static double spawnregion_x2 = 0, spawnregion_y2 = 0;
 static struct wlr_scene_rect *spawnregion_rect = NULL;
@@ -826,6 +843,11 @@ axisnotify(struct wl_listener *listener, void *data)
 	if (bar_hover && event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
 		unsigned int bbtn = (event->delta > 0 || event->delta_discrete > 0)
 				? SCROLL_DOWN : SCROLL_UP;
+		if (selmon != bar_hover) {
+			selmon = bar_hover;
+			if (!barstatusallmons)
+				bar_draw_all();
+		}
 		bar_click(bar_hover, cursor->x, cursor->y, bbtn, mods);
 		return;
 	}
@@ -874,7 +896,14 @@ buttonpress(struct wl_listener *listener, void *data)
 	switch (event->state) {
 	case WL_POINTER_BUTTON_STATE_PRESSED:
 		cursor_mode = CurPressed;
-		selmon = xytomon(cursor->x, cursor->y);
+		{
+			Monitor *m = xytomon(cursor->x, cursor->y);
+			if (m && m != selmon) {
+				selmon = m;
+				if (!barstatusallmons)
+					bar_draw_all();
+			}
+		}
 		if (locked)
 			break;
 
@@ -886,6 +915,9 @@ buttonpress(struct wl_listener *listener, void *data)
 		}
 
 		if (spawnregion_active && event->button == BTN_LEFT) {
+			spawnregion_mon = xytomon(cursor->x, cursor->y);
+			if (!spawnregion_mon)
+				spawnregion_mon = selmon;
 			spawnregion_x1 = cursor->x;
 			spawnregion_y1 = cursor->y;
 			spawnregion_x2 = cursor->x;
@@ -912,7 +944,7 @@ buttonpress(struct wl_listener *listener, void *data)
 			if (!spawnregion_rect)
 #  if SPAWNREGION_STYLE == 1
 				spawnregion_rect = wlr_scene_rect_create(layers[LyrBlock],
-					1, 1, (float[4])SPAWNREGION_COLOR);
+					1, 1, spawnregion_color);
 #  else
 				spawnregion_rect = wlr_scene_rect_create(layers[LyrBlock],
 					1, 1, (float[4]){0.2f, 0.5f, 1.0f, 0.0f});
@@ -947,6 +979,8 @@ buttonpress(struct wl_listener *listener, void *data)
 				wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
 				cursor_mode = CurNormal;
 				canvas_inertia_release(selmon);
+				if (waiting_geo_client && !spawnregion_active)
+					spawnregion(NULL);
 				return;
 			}
 			if (cursor_mode == CurSpawnRegion) {
@@ -954,18 +988,48 @@ buttonpress(struct wl_listener *listener, void *data)
 				return;
 			}
 			inertia_go = (cursor_mode == CurMove);
-			wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
-			cursor_mode = CurNormal;
-			if (grabc && grabc->mon) {
-				int tagidx = getcurrenttag(grabc->mon);
-				grabc->home_cx = grabc->mon->canvas[tagidx].cx;
-				grabc->home_cy = grabc->mon->canvas[tagidx].cy;
+			{
+				int was_resize = (cursor_mode == CurResize);
+				Client *dropped = grabc;
+				wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+				cursor_mode = CurNormal;
+				if (grabc && grabc->mon) {
+					int tagidx = getcurrenttag(grabc->mon);
+					grabc->home_cx = grabc->mon->canvas[tagidx].cx;
+					grabc->home_cy = grabc->mon->canvas[tagidx].cy;
+				}
+				if (inertia_go) {
+					Monitor *m = xytomon(cursor->x, cursor->y);
+					if (m)
+						selmon = m;
+					setmon(grabc, selmon, 0);
+					inertia_release(grabc);
+				}
+				grabc = NULL;
+				if (dropped) {
+					if (was_resize) {
+						struct wlr_box clip;
+						Monitor *om;
+						int cnt = 0;
+						dropped->resize = 0;
+						wl_list_for_each(om, &mons, link) {
+							if (!om->wlr_output->enabled || om->m.width <= 0 || om->m.height <= 0)
+								continue;
+							if (dropped->geom.x < om->m.x + om->m.width
+									&& dropped->geom.x + dropped->geom.width > om->m.x
+									&& dropped->geom.y < om->m.y + om->m.height
+									&& dropped->geom.y + dropped->geom.height > om->m.y)
+								cnt++;
+						}
+						dropped->span_mons = (cnt > 1);
+						client_get_clip(dropped, &clip);
+						client_apply_clip(dropped, &clip);
+					}
+					zoom_update_scene_client(dropped);
+				}
 			}
-			selmon = xytomon(cursor->x, cursor->y);
-			setmon(grabc, selmon, 0);
-			if (inertia_go)
-				inertia_release(grabc);
-			grabc = NULL;
+			if (waiting_geo_client && !spawnregion_active)
+				spawnregion(NULL);
 			return;
 		}
 		cursor_mode = CurNormal;
@@ -1037,6 +1101,10 @@ cleanupmon(struct wl_listener *listener, void *data)
 	}
 
 	closeanim_flush(m);
+	if (spawnregion_mon == m)
+		spawnregion_mon = NULL;
+	if (cin_mon == m)
+		cin_mon = NULL;
 	wl_list_remove(&m->destroy.link);
 	wl_list_remove(&m->frame.link);
 	wl_list_remove(&m->link);
@@ -1131,9 +1199,6 @@ closemon(Monitor *m)
 	}
 
 	wl_list_for_each(c, &clients, link) {
-		if (c->isfloating && c->geom.x > m->m.width)
-			resize(c, (struct wlr_box){.x = c->geom.x - m->w.width, .y = c->geom.y,
-					.width = c->geom.width, .height = c->geom.height}, 0);
 		if (c->mon == m)
 			setmon(c, selmon, c->tags);
 	}
@@ -1194,10 +1259,14 @@ commitnotify(struct wl_listener *listener, void *data)
 		return;
 	}
 
-	resize(c, c->geom, (c->isfloating && !c->isfullscreen));
-
-	if (c->resize && c->resize <= c->surface.xdg->current.configure_serial)
+	if (c->resize && c->resize <= c->surface.xdg->current.configure_serial) {
 		c->resize = 0;
+		zoom_update_scene_client(c);
+	} else if (!c->mon_clipped) {
+		struct wlr_box clip;
+		client_get_clip(c, &clip);
+		client_apply_clip(c, &clip);
+	}
 
 	if (c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9)
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
@@ -1213,15 +1282,17 @@ commitpopup(struct wl_listener *listener, void *data)
 	struct wlr_box box;
 	int type = -1;
 
-	if (!popup->base->initial_commit)
+	if (!popup || !popup->base || !popup->base->initial_commit)
 		return;
 
 	type = toplevel_from_wlr_surface(popup->base->surface, &c, &l);
-	if (!popup->parent || type < 0)
+	if (!popup->parent || !popup->parent->data || type < 0)
 		return;
 	popup->base->surface->data = wlr_scene_xdg_surface_create(
 			popup->parent->data, popup->base);
-	if ((l && !l->mon) || (c && !c->mon)) {
+	if (!popup->base->surface->data || (l && !l->mon) || (c && !c->mon)) {
+		wl_list_remove(&listener->link);
+		free(listener);
 		wlr_xdg_popup_destroy(popup);
 		return;
 	}
@@ -1231,26 +1302,23 @@ commitpopup(struct wl_listener *listener, void *data)
 	if (type != LayerShell && c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9) {
 		Monitor *_m = c->mon;
 		double inv_s = 1.0 / _m->zoom_scale;
-		box.x      = (int)llround(-_m->zoom_pan_x * inv_s) - c->geom.x;
-		box.y      = (int)llround(-_m->zoom_pan_y * inv_s) - c->geom.y;
+		box.x      = (int)llround(((double)_m->m.x - _m->zoom_pan_x) * inv_s) - c->geom.x;
+		box.y      = (int)llround(((double)_m->m.y - _m->zoom_pan_y) * inv_s) - c->geom.y;
 		box.width  = MAX(1, (int)llround((double)_m->m.width  * inv_s));
 		box.height = MAX(1, (int)llround((double)_m->m.height * inv_s));
 	}
 	wlr_xdg_popup_unconstrain_from_box(popup, &box);
 	if (c && c->mon) {
-		struct wlr_scene_tree *ptree = popup->parent->data;
-		struct wlr_scene_node *pnode;
-		PopupZoomData *pzd;
-		pnode = wl_container_of(ptree->children.prev, pnode, link);
-		pzd = ecalloc(1, sizeof(*pzd));
+		struct wlr_scene_tree *stree = popup->base->surface->data;
+		PopupZoomData *pzd = ecalloc(1, sizeof(*pzd));
 		pzd->client = c;
 		pzd->popup  = popup;
-		pzd->node   = pnode;
+		pzd->node   = &stree->node;
 		pzd->commit.notify  = popup_zoom_commit;
 		pzd->destroy.notify = popup_zoom_destroy;
 		wl_list_insert(&popup_zoom_list, &pzd->link);
 		wl_signal_add(&popup->base->surface->events.commit, &pzd->commit);
-		wl_signal_add(&popup->base->events.destroy, &pzd->destroy);
+		wl_signal_add(&popup->events.destroy, &pzd->destroy);
 		popup_zoom_commit(&pzd->commit, NULL);
 	}
 	wl_list_remove(&listener->link);
@@ -1388,7 +1456,7 @@ createmon(struct wl_listener *listener, void *data)
 		wl_list_init(&m->layers[i]);
 
 	wlr_output_state_init(&state);
-	m->tagset[0] = m->tagset[1] = 1;
+	m->tagset[0] = m->tagset[1] = selmon ? selmon->tagset[selmon->seltags] : 1;
 	for (r = monrules; r < END(monrules); r++) {
 		if (!r->name || strstr(wlr_output->name, r->name)) {
 			m->m.x = r->x;
@@ -1398,14 +1466,20 @@ createmon(struct wl_listener *listener, void *data)
 
 			wlr_output_state_set_adaptive_sync_enabled(&state, r->adaptive);
 
-			if(r->mode == -1)
+			if (r->mode == -1) {
 				wlr_output_state_set_custom_mode(&state, r->resx, r->resy,
 				(int) (r->rate > 0 ? r->rate * 1000 : 0));
-			else if (!wl_list_empty(&wlr_output->modes)) {
-				for (int j = 0; j < r->mode; j++) {
-					mode = wl_container_of(mode->link.next, mode, link);
+			} else if (!wl_list_empty(&wlr_output->modes)) {
+				struct wlr_output_mode *pref = wlr_output_preferred_mode(wlr_output);
+				if (r->mode == 0 && pref) {
+					wlr_output_state_set_mode(&state, pref);
+				} else {
+					int j;
+					for (j = 0; j < r->mode && mode->link.next != &wlr_output->modes; j++) {
+						mode = wl_container_of(mode->link.next, mode, link);
+					}
+					wlr_output_state_set_mode(&state, mode);
 				}
-				wlr_output_state_set_mode(&state, mode);
 			}
 
 			break;
@@ -1426,6 +1500,8 @@ createmon(struct wl_listener *listener, void *data)
 			m->seltags = ms->seltags;
 			m->tagset[0] = ms->tagset[0];
 			m->tagset[1] = ms->tagset[1];
+			if (selmon)
+				m->tagset[m->seltags] = selmon->tagset[selmon->seltags];
 			m->canvas = ms->canvas;
 			ms->canvas = NULL;
 			m->zoom_scale = ms->zoom_scale;
@@ -1454,7 +1530,6 @@ createmon(struct wl_listener *listener, void *data)
 		m->zoom_start_pan_y = 0.0;
 		m->zoom_popups_dirty = 0;
 	}
-	wlr_output_state_set_mode(&state, wlr_output_preferred_mode(wlr_output));
 
 	LISTEN(&wlr_output->events.frame, &m->frame, rendermon);
 	LISTEN(&wlr_output->events.destroy, &m->destroy, cleanupmon);
@@ -1747,6 +1822,16 @@ void
 destroynotify(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, destroy);
+	PopupZoomData *pzd, *pzd_tmp;
+
+	wl_list_for_each_safe(pzd, pzd_tmp, &popup_zoom_list, link) {
+		if (pzd->client == c) {
+			wl_list_remove(&pzd->commit.link);
+			wl_list_remove(&pzd->destroy.link);
+			wl_list_remove(&pzd->link);
+			free(pzd);
+		}
+	}
 	wl_list_remove(&c->destroy.link);
 	wl_list_remove(&c->set_title.link);
 	wl_list_remove(&c->fullscreen.link);
@@ -1834,7 +1919,7 @@ focusclient(Client *c, int lift)
 	if (c && client_surface(c) == old)
 		return;
 
-	if ((old_client_type = toplevel_from_wlr_surface(old, &old_c, &old_l)) == XDGShell) {
+	if ((old_client_type = toplevel_from_wlr_surface(old, &old_c, &old_l)) == XDGShell && old_c) {
 		struct wlr_xdg_popup *popup, *tmp;
 		wl_list_for_each_safe(popup, tmp, &old_c->surface.xdg->popups, link)
 			wlr_xdg_popup_destroy(popup);
@@ -1877,6 +1962,31 @@ focusclient(Client *c, int lift)
 	client_activate_surface(client_surface(c), 1);
 }
 
+static Monitor *
+idxtomon(int idx)
+{
+	Monitor *m, *list[32];
+	int n = 0, i, j;
+
+	if (idx < 0)
+		return NULL;
+	wl_list_for_each(m, &mons, link) {
+		if (m->wlr_output->enabled && n < 32)
+			list[n++] = m;
+	}
+	for (i = 0; i < n; i++) {
+		for (j = i + 1; j < n; j++) {
+			if (list[j]->m.x < list[i]->m.x
+					|| (list[j]->m.x == list[i]->m.x && list[j]->m.y < list[i]->m.y)) {
+				Monitor *tmp = list[i];
+				list[i] = list[j];
+				list[j] = tmp;
+			}
+		}
+	}
+	return idx < n ? list[idx] : NULL;
+}
+
 void
 focusmon(const Arg *arg)
 {
@@ -1886,11 +1996,38 @@ focusmon(const Arg *arg)
 			selmon = dirtomon(arg->i);
 		while (!selmon->wlr_output->enabled && i++ < nmons);
 	}
+	if (selmon && selmon->m.width > 0 && xytomon(cursor->x, cursor->y) != selmon)
+		wlr_cursor_warp_closest(cursor, NULL,
+				selmon->m.x + selmon->m.width / 2.0,
+				selmon->m.y + selmon->m.height / 2.0);
 	focusclient(focustop(selmon), 1);
 }
 
 void
-focusstack(const Arg *arg)
+focusmonidx(const Arg *arg)
+{
+	Monitor *m = idxtomon(arg->i);
+	if (!m)
+		return;
+	selmon = m;
+	if (selmon->m.width > 0 && xytomon(cursor->x, cursor->y) != selmon)
+		wlr_cursor_warp_closest(cursor, NULL,
+				selmon->m.x + selmon->m.width / 2.0,
+				selmon->m.y + selmon->m.height / 2.0);
+	focusclient(focustop(selmon), 1);
+}
+
+void
+tagmonidx(const Arg *arg)
+{
+	Client *sel = focustop(selmon);
+	Monitor *m = idxtomon(arg->i);
+	if (sel && m && sel->mon != m)
+		setmon(sel, m, 0);
+}
+
+static void
+focusstack_only(const Arg *arg)
 {
 	Client *c, *sel = focustop(selmon);
 	if (!sel || (sel->isfullscreen && !client_has_children(sel)))
@@ -1911,7 +2048,14 @@ focusstack(const Arg *arg)
 		}
 	}
 	focusclient(c, 1);
-	if (selmon)
+}
+
+void
+focusstack(const Arg *arg)
+{
+	Client *c;
+	focusstack_only(arg);
+	if (selmon && (c = focustop(selmon)))
 		bringintoview(c);
 }
 
@@ -1923,11 +2067,14 @@ focusstackcenter(const Arg *arg)
 	int dx, dy;
 	double s, scr_cx, scr_cy;
 
-	focusstack(arg);
+	focusstack_only(arg);
 
-	m = selmon;
+	m = xytomon(cursor->x, cursor->y);
+	if (!m)
+		m = selmon;
 	if (!m)
 		return;
+	selmon = m;
 	if (!(c = focustop(m)) || c->isfullscreen)
 		return;
 
@@ -1944,6 +2091,57 @@ focusstackcenter(const Arg *arg)
 		return;
 
 	canvas_shift(m, dx, dy, animatecanvas);
+}
+
+static void
+focusstackcenterzoom(const Arg *arg)
+{
+	focusstack_only(arg);
+	centerwindowzoom(arg);
+}
+
+void
+centerwindowzoom(const Arg *arg)
+{
+	Monitor *m;
+	Client *c;
+	int dx, dy;
+	double old_s, bw, bh, new_s, fx, fy, lx, ly;
+	(void)arg;
+
+	m = xytomon(cursor->x, cursor->y);
+	if (!m)
+		m = selmon;
+	if (!m)
+		return;
+	selmon = m;
+	if (!(c = focustop(m)) || c->isfullscreen)
+		return;
+
+bw = MAX(1, c->geom.width);
+bh = MAX(1, c->geom.height);
+new_s = MIN((double)m->w.width  * 0.95 / bw,
+            (double)m->w.height * 0.95 / bh);
+if (new_s < ZOOMMIN)
+new_s = ZOOMMIN;
+if (new_s > ZOOMMAX)
+new_s = ZOOMMAX;
+
+old_s = m->zoom_scale;
+if (fabs(old_s) < 1e-9)
+old_s = 1.0;
+
+fx = m->w.x + m->w.width  / 2.0;
+fy = m->w.y + m->w.height / 2.0;
+lx = (fx - m->zoom_pan_x) / old_s;
+ly = (fy - m->zoom_pan_y) / old_s;
+
+dx = (int)llround(lx - (c->geom.x + c->geom.width  / 2.0));
+dy = (int)llround(ly - (c->geom.y + c->geom.height / 2.0));
+if (dx != 0 || dy != 0)
+canvas_shift(m, dx, dy, animatecanvas);
+
+zoom_start_mon(m, fx, fy, lx, ly, new_s);
 }
 
 void
@@ -2020,11 +2218,42 @@ focustop(Monitor *m)
 	return NULL;
 }
 
+static int
+mon_has_fullscreen(Monitor *m)
+{
+	Client *c = m ? focustop(m) : NULL;
+	return c && c->isfullscreen;
+}
+
+static void
+apply_fakefullscreen(Client *c, int on)
+{
+	int w = MAX(1, c->geom.width - 2 * (int)c->bw);
+	int h = MAX(1, c->geom.height - 2 * (int)c->bw);
+
+	c->isfakefullscreen = on;
+	client_set_bounds(c, w, h);
+	if (!client_is_x11(c))
+		wlr_xdg_toplevel_set_size(c->surface.xdg->toplevel, w, h);
+	client_set_fullscreen(c, on);
+	printstatus();
+}
+
 void
 fullscreennotify(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, fullscreen);
-	setfullscreen(c, client_wants_fullscreen(c));
+	int wants = client_wants_fullscreen(c);
+
+	if (c->isfakefullscreen) {
+		if (!wants) {
+			apply_fakefullscreen(c, 0);
+		} else if (!client_is_x11(c) && c->surface.xdg->initialized) {
+			wlr_xdg_surface_schedule_configure(c->surface.xdg);
+		}
+		return;
+	}
+	setfullscreen(c, wants);
 }
 
 void
@@ -2103,6 +2332,11 @@ keybinding(uint32_t mods, xkb_keysym_t sym)
 				&& xkb_keysym_to_lower(sym) == xkb_keysym_to_lower(k->keysym)
 				&& k->func) {
 			k->func(&k->arg);
+			if (k->func == movecanvas || k->func == zoom
+					|| k->func == movewinbykeys || k->func == resizewinbykeys
+					|| k->func == barspawn || k->func == focusstack
+					|| k->func == focusstackcenter || k->func == focusstackcenterzoom)
+				return 2;
 			return 1;
 		}
 	}
@@ -2145,29 +2379,59 @@ keypress(struct wl_listener *listener, void *data)
 				nsyms = n;
 			}
 
-	int handled = 0;
-	uint32_t mods = wlr_keyboard_get_modifiers(&group->wlr_group->keyboard);
+	{
+		static uint32_t suppressed_keys[16];
+		static int n_suppressed = 0;
+		int handled = 0, repeatable = 0;
+		uint32_t mods = wlr_keyboard_get_modifiers(&group->wlr_group->keyboard);
 
-	wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
+		wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
 
-	if (!locked && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-		for (i = 0; i < nsyms; i++)
-			handled = keybinding(mods, syms[i]) || handled;
+		if (!locked && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+			for (i = 0; i < nsyms; i++) {
+				int r = keybinding(mods, syms[i]);
+				if (r) {
+					handled = 1;
+					if (r == 2)
+						repeatable = 1;
+				}
+			}
+			if (handled) {
+				int found = 0;
+				for (i = 0; i < n_suppressed; i++) {
+					if (suppressed_keys[i] == event->keycode) {
+						found = 1;
+						break;
+					}
+				}
+				if (!found && n_suppressed < (int)LENGTH(suppressed_keys))
+					suppressed_keys[n_suppressed++] = event->keycode;
+			}
+		} else if (event->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+			for (i = 0; i < n_suppressed; i++) {
+				if (suppressed_keys[i] == event->keycode) {
+					suppressed_keys[i] = suppressed_keys[--n_suppressed];
+					handled = 1;
+					break;
+				}
+			}
+		}
+
+		if (repeatable && event->state == WL_KEYBOARD_KEY_STATE_PRESSED
+				&& group->wlr_group->keyboard.repeat_info.delay > 0) {
+			group->mods = mods;
+			group->keysyms = syms;
+			group->nsyms = nsyms;
+			wl_event_source_timer_update(group->key_repeat_source,
+					group->wlr_group->keyboard.repeat_info.delay);
+		} else {
+			group->nsyms = 0;
+			wl_event_source_timer_update(group->key_repeat_source, 0);
+		}
+
+		if (handled)
+			return;
 	}
-
-	if (handled && group->wlr_group->keyboard.repeat_info.delay > 0) {
-		group->mods = mods;
-		group->keysyms = syms;
-		group->nsyms = nsyms;
-		wl_event_source_timer_update(group->key_repeat_source,
-				group->wlr_group->keyboard.repeat_info.delay);
-	} else {
-		group->nsyms = 0;
-		wl_event_source_timer_update(group->key_repeat_source, 0);
-	}
-
-	if (handled)
-		return;
 
 	wlr_seat_set_keyboard(seat, &group->wlr_group->keyboard);
 	wlr_seat_keyboard_notify_key(seat, event->time_msec,
@@ -2983,8 +3247,14 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 		wlr_cursor_move(cursor, device, dx, dy);
 		wlr_idle_notifier_v1_notify_activity(idle_notifier, seat);
 
-		if (sloppyfocus)
-			selmon = xytomon(cursor->x, cursor->y);
+		if (sloppyfocus) {
+			Monitor *newmon = xytomon(cursor->x, cursor->y);
+			if (newmon && newmon != selmon) {
+				selmon = newmon;
+				if (!barstatusallmons)
+					bar_draw_all();
+			}
+		}
 	}
 
 	wlr_scene_node_set_position(&drag_icon->node, (int)round(cursor->x), (int)round(cursor->y));
@@ -3001,7 +3271,6 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 			double raw_dx, raw_dy;
 			double pdx_f, pdy_f;
 			int pdx, pdy;
-			Client *pc;
 			if (!selmon) {
 				canvas_panning = 0;
 				cursor_mode = CurNormal;
@@ -3028,16 +3297,8 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 			pdy = (int)canvas_pan_accum_y;
 			canvas_pan_accum_x -= pdx;
 			canvas_pan_accum_y -= pdy;
-			selmon->canvas[tagidx].cx += pdx;
-			selmon->canvas[tagidx].cy += pdy;
+			canvas_pan_mon(selmon, pdx, pdy);
 			inertia_sample(selmon->canvas[tagidx].cx, selmon->canvas[tagidx].cy);
-			wl_list_for_each(pc, &clients, link) {
-				if (!VISIBLEON(pc, selmon))
-					continue;
-				pc->geom.x += pdx;
-				pc->geom.y += pdy;
-			}
-			zoom_apply(selmon);
 		} else if (grabc) {
 			{
 				double zmv_s = grabc->mon ? grabc->mon->zoom_scale : 1.0;
@@ -3053,26 +3314,32 @@ motionnotify(uint32_t time, struct wlr_input_device *device, double dx, double d
 		}
 		return;
 	} else if (cursor_mode == CurResize) {
-		if (grabc && grabc->mon) {
-			double rzs = grabc->mon->zoom_scale;
-			int rzsx, rzsy, new_w, new_h;
+		if (grabc) {
 			struct wlr_box geo;
-			if (fabs(rzs) < 1e-9) rzs = 1.0;
-			rzsx = (int)llround(resize_grab_world_x * rzs + grabc->mon->zoom_pan_x);
-			rzsy = (int)llround(resize_grab_world_y * rzs + grabc->mon->zoom_pan_y);
-			new_w = (int)llround((cursor->x - rzsx) / rzs);
-			new_h = (int)llround((cursor->y - rzsy) / rzs);
-			geo = (struct wlr_box){.x = grabc->geom.x, .y = grabc->geom.y,
-				.width = new_w, .height = new_h};
+			uint64_t now_ms = lilith_monotonic_ms();
+			uint64_t min_dt = grabc->resize ? 33 : 16;
+			if (now_ms - resize_last_ms < min_dt)
+				return;
+			if (grabc->mon) {
+				double rzs = grabc->mon->zoom_scale;
+				int rzsx, rzsy, new_w, new_h;
+				if (fabs(rzs) < 1e-9) rzs = 1.0;
+				rzsx = (int)llround(resize_grab_world_x * rzs + grabc->mon->zoom_pan_x);
+				rzsy = (int)llround(resize_grab_world_y * rzs + grabc->mon->zoom_pan_y);
+				new_w = (int)llround((cursor->x - rzsx) / rzs);
+				new_h = (int)llround((cursor->y - rzsy) / rzs);
+				geo = (struct wlr_box){.x = grabc->geom.x, .y = grabc->geom.y,
+					.width = new_w, .height = new_h};
+			} else {
+				geo = (struct wlr_box){.x = grabc->geom.x, .y = grabc->geom.y,
+					.width = (int)round(cursor->x) - grabc->geom.x,
+					.height = (int)round(cursor->y) - grabc->geom.y};
+			}
 			resize_magnetically(grabc, grabc->mon, &geo);
-			resize(grabc, geo, 1);
-		} else {
-			struct wlr_box geo;
-			geo = (struct wlr_box){.x = grabc->geom.x, .y = grabc->geom.y,
-				.width = (int)round(cursor->x) - grabc->geom.x,
-				.height = (int)round(cursor->y) - grabc->geom.y};
-			resize_magnetically(grabc, grabc->mon, &geo);
-			resize(grabc, geo, 1);
+			if (geo.width != grabc->geom.width || geo.height != grabc->geom.height) {
+				resize_last_ms = now_ms;
+				resize(grabc, geo, 1);
+			}
 		}
 		return;
 	}
@@ -3104,6 +3371,7 @@ moveresize(const Arg *arg)
 		return;
 
 	setfloating(grabc, 1);
+	grabc->ismaximized = 0;
 	resize_snap_x_target = 0;
 	resize_snap_y_target = 0;
 	switch (cursor_mode = arg->ui) {
@@ -3297,7 +3565,6 @@ rendermon(struct wl_listener *listener, void *data)
 {
 	Monitor *m = wl_container_of(listener, m, frame);
 	Client *c;
-	struct wlr_output_state pending = {0};
 	struct timespec now;
 
 	pan_anim_step(m);
@@ -3319,18 +3586,18 @@ rendermon(struct wl_listener *listener, void *data)
 			goto skip;
 	}
 
-	if (fabs(m->zoom_scale - 1.0) > 1e-5)
-		zoom_apply(m);
+	wl_list_for_each(c, &clients, link) {
+		if (c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9
+				&& client_surface(c)->mapped && VISIBLEON(c, c->mon))
+			wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
+	}
 
-	if (!wlr_scene_output_build_state(m->scene_output, &pending, NULL))
-		goto skip;
-	if (!wlr_output_commit_state(m->wlr_output, &pending))
+	if (!wlr_scene_output_commit(m->scene_output, NULL))
 		wlr_log(WLR_ERROR, "Failed to commit rendered frame on %s", m->wlr_output->name);
 
 skip:
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	wlr_scene_output_send_frame_done(m->scene_output, &now);
-	wlr_output_state_finish(&pending);
 }
 
 void
@@ -3362,6 +3629,16 @@ requestmonstate(struct wl_listener *listener, void *data)
 	updatemons(NULL, NULL);
 }
 
+static void
+client_apply_clip(Client *c, const struct wlr_box *clip)
+{
+	if (c->has_last_clip && wlr_box_equal(&c->last_clip, clip))
+		return;
+	c->last_clip = *clip;
+	c->has_last_clip = 1;
+	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, clip);
+}
+
 void
 resize(Client *c, struct wlr_box geo, int interact)
 {
@@ -3378,16 +3655,16 @@ resize(Client *c, struct wlr_box geo, int interact)
 	if (c->mon && fabs(c->mon->zoom_scale - 1.0) >= 1e-9) {
 		c->geom.width  = MAX(1 + 2 * (int)c->bw, c->geom.width);
 		c->geom.height = MAX(1 + 2 * (int)c->bw, c->geom.height);
-	} else
-	if (!c->isfloating || cursor_mode == CurResize)
+	} else if (!c->isfullscreen && (!c->isfloating || cursor_mode == CurResize))
 		applybounds(c, bbox);
-
-	zoom_update_scene_client(c);
 
 	c->resize = client_set_size(c, c->geom.width - 2 * c->bw,
 			c->geom.height - 2 * c->bw);
-	client_get_clip(c, &clip);
-	wlr_scene_subsurface_tree_set_clip(&c->scene_surface->node, &clip);
+	if (cursor_mode != CurResize || !c->resize) {
+		client_get_clip(c, &clip);
+		client_apply_clip(c, &clip);
+		zoom_update_scene_client(c);
+	}
 }
 
 void
@@ -3400,6 +3677,7 @@ run(char *startup_cmd)
 
 	if (!wlr_backend_start(backend))
 		die("startup: backend_start");
+	if (fork() == 0) { setsid(); execl("/bin/sh", "/bin/sh", "-c", "$HOME/.local/bin/lilith-autostart", NULL); _exit(0); }
 
 	if (startup_cmd) {
 		int piperw[2];
@@ -3469,15 +3747,15 @@ setfloating(Client *c, int floating)
 void
 setfullscreen(Client *c, int fullscreen)
 {
-	if (c->isfakefullscreen)
-		return;
+	if (fullscreen && c->isfakefullscreen)
+		c->isfakefullscreen = 0;
 	c->isfullscreen = fullscreen;
 	if (!c->mon || !client_surface(c)->mapped)
 		return;
 
-		c->bw = fullscreen ? 0 : (innerborderpx + outerborderpx);
-		c->ibw = fullscreen ? 0 : innerborderpx;
-		c->obw = fullscreen ? 0 : outerborderpx;
+	c->bw = fullscreen ? 0 : (innerborderpx + outerborderpx);
+	c->ibw = fullscreen ? 0 : innerborderpx;
+	c->obw = fullscreen ? 0 : outerborderpx;
 
 	client_set_fullscreen(c, fullscreen);
 	wlr_scene_node_reparent(&c->scene->node, layers[c->isfullscreen
@@ -3498,14 +3776,60 @@ setmon(Client *c, Monitor *m, uint32_t newtags)
 {
 	Monitor *oldmon = c->mon;
 
+	if (c->mon != m) {
+		c->span_mons = 0;
+	}
 	if (oldmon == m)
 		return;
 	c->mon = m;
 	c->prev = c->geom;
 
+	if (!oldmon && m && client_surface(c)->mapped && !c->isfullscreen
+			&& c->geom.x == 0 && c->geom.y == 0
+			&& m->w.width > 0 && m->w.height > 0) {
+		double s = fabs(m->zoom_scale) > 1e-9 ? m->zoom_scale : 1.0;
+		double cx = (double)m->w.x + MAX(0.0, ((double)m->w.width - (double)c->geom.width * s) / 2.0);
+		double cy = (double)m->w.y + MAX(0.0, ((double)m->w.height - (double)c->geom.height * s) / 2.0);
+		c->geom.x = (int)llround((cx - m->zoom_pan_x) / s);
+		c->geom.y = (int)llround((cy - m->zoom_pan_y) / s);
+		c->prev = c->geom;
+	}
+
+	if (oldmon && m && client_surface(c)->mapped && !c->isfullscreen) {
+		double old_s = fabs(oldmon->zoom_scale) > 1e-9 ? oldmon->zoom_scale : 1.0;
+		double new_s = fabs(m->zoom_scale) > 1e-9 ? m->zoom_scale : 1.0;
+		double vis_x = (double)c->geom.x * old_s + oldmon->zoom_pan_x;
+		double vis_y = (double)c->geom.y * old_s + oldmon->zoom_pan_y;
+
+		if (c == grabc) {
+			c->geom.x = (int)llround((vis_x - m->zoom_pan_x) / new_s);
+			c->geom.y = (int)llround((vis_y - m->zoom_pan_y) / new_s);
+		} else if (m->w.width > 0 && m->w.height > 0) {
+			double rx = oldmon->w.width > 0 ? vis_x - oldmon->w.x : 0.0;
+			double ry = oldmon->w.height > 0 ? vis_y - oldmon->w.y : 0.0;
+			double sw = (double)c->geom.width * new_s;
+			double sh = (double)c->geom.height * new_s;
+			double tx = (double)m->w.x + rx;
+			double ty = (double)m->w.y + ry;
+			if (tx + sw > m->w.x + m->w.width)
+				tx = MAX((double)m->w.x, (double)(m->w.x + m->w.width) - sw);
+			if (tx < m->w.x)
+				tx = (double)m->w.x;
+			if (ty + sh > m->w.y + m->w.height)
+				ty = MAX((double)m->w.y, (double)(m->w.y + m->w.height) - sh);
+			if (ty < m->w.y)
+				ty = (double)m->w.y;
+			c->geom.x = (int)llround((tx - m->zoom_pan_x) / new_s);
+			c->geom.y = (int)llround((ty - m->zoom_pan_y) / new_s);
+		}
+		c->prev = c->geom;
+	}
+
 	if (oldmon)
 		arrange(oldmon);
 	if (m) {
+		if (client_surface(c))
+			client_set_scale(client_surface(c), m->wlr_output->scale);
 		resize(c, c->geom, 0);
 		c->tags = newtags ? newtags : m->tagset[m->seltags];
 
@@ -3520,6 +3844,7 @@ c->prev.x = (m->w.width - c->prev.width) / 2 + m->w.x;
 			c->home_cx = m->canvas[tagidx].cx;
 			c->home_cy = m->canvas[tagidx].cy;
 		}
+		arrange(m);
 	}
 	focusclient(focustop(selmon), 1);
 }
@@ -3747,12 +4072,12 @@ tag(const Arg *arg)
 #if TAG_KEEP_VIEW
 				{
 					int _t = getcurrenttag(selmon);
-					sel->saved_cx = selmon->canvas[_t].cx + (selmon->w.width  - sel->geom.width)  / 2;
-					sel->saved_cy = selmon->canvas[_t].cy + (selmon->w.y - selmon->m.y) + (selmon->w.height - sel->geom.height) / 2;
+					sel->saved_cx = selmon->canvas[_t].cx + selmon->w.x + (selmon->w.width  - sel->geom.width)  / 2;
+					sel->saved_cy = selmon->canvas[_t].cy + selmon->w.y + (selmon->w.height - sel->geom.height) / 2;
 				}
 #else
-				sel->saved_cx = selmon->canvas[_i].cx + (selmon->w.width  - sel->geom.width)  / 2;
-				sel->saved_cy = selmon->canvas[_i].cy + (selmon->w.y - selmon->m.y) + (selmon->w.height - sel->geom.height) / 2;
+				sel->saved_cx = selmon->canvas[_i].cx + selmon->w.x + (selmon->w.width  - sel->geom.width)  / 2;
+				sel->saved_cy = selmon->canvas[_i].cy + selmon->w.y + (selmon->w.height - sel->geom.height) / 2;
 #endif
 				sel->saved_cw = sel->geom.width;
 				sel->saved_ch = sel->geom.height;
@@ -4024,27 +4349,70 @@ togglefakefullscreen(const Arg *arg)
 {
 	Client *c = focustop(selmon);
 
-	if (!c || !c->mon || c->isfullscreen)
+	if (!c || !c->mon)
+		return;
+	if (c->isfullscreen)
+		setfullscreen(c, 0);
+
+	apply_fakefullscreen(c, !c->isfakefullscreen);
+}
+
+void
+togglemaximizecanvas(const Arg *arg)
+{
+	Monitor *m = xytomon(cursor->x, cursor->y);
+	Client *c;
+	(void)arg;
+
+	if (!m)
+		m = selmon;
+	if (!m)
+		return;
+	selmon = m;
+	c = focustop(m);
+	if (!c || c->isfullscreen)
 		return;
 
-	if (!c->isfakefullscreen) {
+	if (!c->ismaximized) {
+		struct wlr_box target;
 		c->prev = c->geom;
-		c->isfakefullscreen = 1;
+		c->ismaximized = 1;
+		c->span_mons = 0;
 		if (!c->isfloating)
 			setfloating(c, 1);
-
+		if (fabs(m->zoom_scale - 1.0) >= 1e-9
+				|| fabs(m->zoom_pan_x) >= 1e-3 || fabs(m->zoom_pan_y) >= 1e-3) {
+			m->zoom_scale = 1.0;
+			m->zoom_target = 1.0;
+			m->zoom_pan_x = 0.0;
+			m->zoom_pan_y = 0.0;
+			m->zoom_anim_t = 1.0;
+			m->zoom_popups_dirty = 1;
+		}
 		c->bw = innerborderpx + outerborderpx;
 		c->ibw = innerborderpx;
 		c->obw = outerborderpx;
-		resize(c, c->mon->m, 0);
+		target.width  = MAX(1 + 2 * (int)c->bw, (int)llround((double)m->w.width  * 0.95));
+		target.height = MAX(1 + 2 * (int)c->bw, (int)llround((double)m->w.height * 0.95));
+		target.x = m->w.x + (m->w.width  - target.width)  / 2;
+		target.y = m->w.y + (m->w.height - target.height) / 2;
+		resize(c, target, 0);
 	} else {
-		c->isfakefullscreen = 0;
+		struct wlr_box prev = c->prev;
+		c->ismaximized = 0;
 		c->bw = innerborderpx + outerborderpx;
 		c->ibw = innerborderpx;
 		c->obw = outerborderpx;
-		resize(c, c->prev, 0);
+		if (m->m.width > 0 && m->m.height > 0
+				&& (prev.x >= m->m.x + m->m.width || prev.x + prev.width <= m->m.x
+					|| prev.y >= m->m.y + m->m.height || prev.y + prev.height <= m->m.y)) {
+			prev.x = m->w.x + (m->w.width  - prev.width)  / 2;
+			prev.y = m->w.y + (m->w.height - prev.height) / 2;
+		}
+		resize(c, prev, 0);
 	}
-	arrange(c->mon);
+	if (c->mon)
+		arrange(c->mon);
 	printstatus();
 }
 
@@ -4059,7 +4427,7 @@ snaptoposition(const Arg *arg)
 	int state = -1;
 	int halfw, halfh, rightw, bottomh;
 
-	if (!c || !c->mon || c->isfullscreen || c->isfakefullscreen)
+	if (!c || !c->mon || c->isfullscreen)
 		return;
 	if (!c->isfloating)
 		setfloating(c, 1);
@@ -4218,12 +4586,17 @@ void
 toggleview(const Arg *arg)
 {
 	uint32_t newtagset;
+	Monitor *m;
 	if (!(newtagset = selmon ? selmon->tagset[selmon->seltags] ^ (arg->ui & TAGMASK) : 0))
 		return;
 
-	selmon->tagset[selmon->seltags] = newtagset;
+	wl_list_for_each(m, &mons, link) {
+		if (!m->wlr_output->enabled)
+			continue;
+		m->tagset[m->seltags] = newtagset;
+		arrange(m);
+	}
 	focusclient(focustop(selmon), 1);
-	arrange(selmon);
 	printstatus();
 }
 
@@ -4274,8 +4647,26 @@ unmapnotify(struct wl_listener *listener, void *data)
 		wl_list_remove(&c->flink);
 	}
 
-	if (c == waiting_geo_client)
+	if (c == waiting_geo_client) {
 		waiting_geo_client = NULL;
+		if (spawnregion_active || cursor_mode == CurSpawnRegion) {
+			spawnregion_active = 0;
+			spawnregion_mon = NULL;
+			if (cursor_mode == CurSpawnRegion)
+				cursor_mode = CurNormal;
+			if (spawnregion_rect)
+				wlr_scene_node_set_enabled(&spawnregion_rect->node, 0);
+#if SPAWNREGION_STYLE == 2
+			{
+				int _i;
+				for (_i = 0; _i < 8; _i++)
+					if (spawnregion_border[_i])
+						wlr_scene_node_set_enabled(&spawnregion_border[_i]->node, 0);
+			}
+#endif
+			wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
+		}
+	}
 
 	wlr_scene_node_destroy(&c->scene->node);
 	printstatus();
@@ -4316,12 +4707,32 @@ updatemons(struct wl_listener *listener, void *data)
 	wlr_scene_rect_set_size(locked_bg, sgeom.width, sgeom.height);
 
 	wl_list_for_each(m, &mons, link) {
+		struct wlr_box oldm;
 		if (!m->wlr_output->enabled)
 			continue;
 		config_head = wlr_output_configuration_head_v1_create(config, m->wlr_output);
 
+		oldm = m->m;
 		wlr_output_layout_get_box(output_layout, m->wlr_output, &m->m);
 		m->w = m->m;
+		if (oldm.width > 0 && (oldm.x != m->m.x || oldm.y != m->m.y)) {
+			int dx = m->m.x - oldm.x;
+			int dy = m->m.y - oldm.y;
+			wl_list_for_each(c, &clients, link) {
+				if (c->mon != m)
+					continue;
+				c->geom.x += dx;
+				c->geom.y += dy;
+				c->prev.x += dx;
+				c->prev.y += dy;
+				if (c->was_on_canvas) {
+					c->saved_cx += dx;
+					c->saved_cy += dy;
+				}
+			}
+			m->zoom_pan_x += (double)dx * (1.0 - m->zoom_scale);
+			m->zoom_pan_y += (double)dy * (1.0 - m->zoom_scale);
+		}
 		wlr_scene_output_set_position(m->scene_output, m->m.x, m->m.y);
 		bar_mon_layout(m);
 
@@ -4371,8 +4782,10 @@ void
 updatetitle(struct wl_listener *listener, void *data)
 {
 	Client *c = wl_container_of(listener, c, set_title);
-	if (c == focustop(c->mon))
-		printstatus();
+	if (c == focustop(c->mon)) {
+		printf("%s title %s\n", c->mon->wlr_output->name, client_get_title(c));
+		fflush(stdout);
+	}
 }
 
 void
@@ -4391,57 +4804,72 @@ urgent(struct wl_listener *listener, void *data)
 		client_set_border_color(c, urgent_inner_border_color, urgent_outer_border_color);
 }
 
-void
-view(const Arg *arg)
+static void
+view_mon(Monitor *m, uint32_t ns)
 {
 	int tag_dir = 1;
 	int keep_cx = 0, keep_cy = 0;
 
-	if (!selmon || (arg->ui & TAGMASK) == selmon->tagset[selmon->seltags])
+	if (!m || !m->wlr_output->enabled || ns == m->tagset[m->seltags])
 		return;
 
 	{
-		uint32_t ns = (arg->ui & TAGMASK) ? (arg->ui & TAGMASK)
-			: selmon->tagset[selmon->seltags ^ 1];
-		int oi = getcurrenttag(selmon), ni = 0;
+		int oi = getcurrenttag(m), ni = 0;
 		while (ni < TAGCOUNT - 1 && !(ns & (1u << ni)))
 			ni++;
 		tag_dir = ni < oi ? -1 : 1;
-		tagslide_capture(selmon, tag_dir, ns);
+		tagslide_capture(m, tag_dir, ns);
 	}
 
-	save_canvas_positions(selmon);
+	save_canvas_positions(m);
 	{
-		int _oldtag = getcurrenttag(selmon);
-		keep_cx = selmon->canvas[_oldtag].cx;
-		keep_cy = selmon->canvas[_oldtag].cy;
+		int _oldtag = getcurrenttag(m);
+		keep_cx = m->canvas[_oldtag].cx;
+		keep_cy = m->canvas[_oldtag].cy;
 	}
 
-	pan_anim_cancel(selmon);
+	pan_anim_cancel(m);
 
-	selmon->seltags ^= 1;
-	if (arg->ui & TAGMASK)
-		selmon->tagset[selmon->seltags] = arg->ui & TAGMASK;
+	m->seltags ^= 1;
+	m->tagset[m->seltags] = ns;
 
 	{
-		int _newtag = getcurrenttag(selmon);
+		int _newtag = getcurrenttag(m);
 		Client *_c;
 #if TAG_KEEP_VIEW
-		selmon->canvas[_newtag].saved_cx = keep_cx;
-		selmon->canvas[_newtag].saved_cy = keep_cy;
+		m->canvas[_newtag].saved_cx = keep_cx;
+		m->canvas[_newtag].saved_cy = keep_cy;
 #endif
-		restore_canvas_positions(selmon);
+		restore_canvas_positions(m);
 		wl_list_for_each(_c, &clients, link)
-			if (VISIBLEON(_c, selmon))
+			if (VISIBLEON(_c, m))
 				_c->isfloating = 1;
 	}
 
-	tagslide_start(selmon, tag_dir);
+	tagslide_start(m, tag_dir);
+	arrange(m);
+	if (m->tag_anim)
+		zoom_apply(m);
+	tagopen_start(m);
+}
+
+void
+view(const Arg *arg)
+{
+	uint32_t ns;
+	Monitor *m;
+
+	if (!selmon)
+		return;
+	ns = (arg->ui & TAGMASK) ? (arg->ui & TAGMASK)
+		: selmon->tagset[selmon->seltags ^ 1];
+	if (ns == selmon->tagset[selmon->seltags])
+		return;
+
+	wl_list_for_each(m, &mons, link)
+		view_mon(m, ns);
+
 	focusclient(focustop(selmon), 1);
-	arrange(selmon);
-	if (selmon->tag_anim)
-		zoom_apply(selmon);
-	tagopen_start(selmon);
 	printstatus();
 }
 
@@ -4512,6 +4940,13 @@ xytonode(double x, double y, struct wlr_surface **psurface,
 		if (c && c->type == LayerShell) {
 			l = (LayerSurface *)c;
 			c = NULL;
+		}
+		if (c && c->mon && c != grabc && !c->span_mons) {
+			Monitor *pmon = xytomon(x, y);
+			if (pmon && c->mon != pmon) {
+				c = NULL;
+				surface = NULL;
+			}
 		}
 	}
 
@@ -4603,7 +5038,9 @@ createnotifyx11(struct wl_listener *listener, void *data)
 	c = xsurface->data = ecalloc(1, sizeof(*c));
 	c->surface.xwayland = xsurface;
 	c->type = X11;
-	c->bw = client_is_unmanaged(c) ? 0 : innerborderpx;
+	c->ibw = client_is_unmanaged(c) ? 0 : innerborderpx;
+	c->obw = client_is_unmanaged(c) ? 0 : outerborderpx;
+	c->bw = c->ibw + c->obw;
 
 	LISTEN(&xsurface->events.associate, &c->associate, associatex11);
 	LISTEN(&xsurface->events.destroy, &c->destroy, destroynotify);
@@ -4645,11 +5082,21 @@ xwaylandready(struct wl_listener *listener, void *data)
 
 	wlr_xwayland_set_seat(xwayland, seat);
 
-	if ((xcursor = wlr_xcursor_manager_get_xcursor(cursor_mgr, "default", 1)))
-		wlr_xwayland_set_cursor(xwayland,
-				xcursor->images[0]->buffer, xcursor->images[0]->width * 4,
-				xcursor->images[0]->width, xcursor->images[0]->height,
-				xcursor->images[0]->hotspot_x, xcursor->images[0]->hotspot_y);
+	if ((xcursor = wlr_xcursor_manager_get_xcursor(cursor_mgr, "default", 1))) {
+		struct wlr_xcursor_image *img = xcursor->images[0];
+		size_t sz = (size_t)img->width * (size_t)img->height * 4;
+		WpBuffer *b = ecalloc(1, sizeof(*b));
+		b->px = malloc(sz);
+		if (b->px) {
+			memcpy(b->px, img->buffer, sz);
+			wlr_buffer_init(&b->base, &wp_buf_impl, (int)img->width, (int)img->height);
+			wlr_xwayland_set_cursor(xwayland, &b->base,
+					(int32_t)img->hotspot_x, (int32_t)img->hotspot_y);
+			wlr_buffer_drop(&b->base);
+		} else {
+			free(b);
+		}
+	}
 }
 #endif
 
@@ -4673,29 +5120,43 @@ canvas_move_window(Client *c, int x, int y)
 	zoom_update_scene_client(c);
 }
 
+static void
+canvas_pan_mon(Monitor *m, int dx, int dy)
+{
+	Client *c;
+	int tagidx;
+
+	if (!m || !m->wlr_output->enabled)
+		return;
+	tagidx = getcurrenttag(m);
+	wl_list_for_each(c, &clients, link) {
+		if (!VISIBLEON(c, m) || c->isfullscreen)
+			continue;
+		c->geom.x += dx;
+		c->geom.y += dy;
+		if (c->ismaximized) {
+			c->prev.x += dx;
+			c->prev.y += dy;
+		}
+	}
+	if (m->canvas) {
+		m->canvas[tagidx].cx += dx;
+		m->canvas[tagidx].cy += dy;
+	}
+	zoom_apply(m);
+}
+
 void
 homecanvas(const Arg *arg)
 {
-	Client *c;
 	int tagidx, cx, cy;
-	if (!selmon)
+	if (!selmon || mon_has_fullscreen(selmon))
 		return;
 
 	tagidx = getcurrenttag(selmon);
 	cx = selmon->canvas[tagidx].cx;
 	cy = selmon->canvas[tagidx].cy;
-
-	wl_list_for_each(c, &clients, link) {
-		if (!(c->tags & (1u << tagidx)) || c->mon != selmon)
-			continue;
-		c->geom.x -= cx;
-		c->geom.y -= cy;
-	}
-
-	selmon->canvas[tagidx].cx = 0;
-	selmon->canvas[tagidx].cy = 0;
-
-	zoom_apply(selmon);
+	canvas_pan_mon(selmon, -cx, -cy);
 }
 
 #ifndef MOVE_CANVAS_STEP
@@ -4705,14 +5166,9 @@ homecanvas(const Arg *arg)
 void
 movecanvas(const Arg *arg)
 {
-	Client *c;
-	int tagidx, dx, dy;
-	if (!selmon)
+	int dx = 0, dy = 0;
+	if (!selmon || mon_has_fullscreen(selmon))
 		return;
-
-	tagidx = getcurrenttag(selmon);
-	dx = 0;
-	dy = 0;
 
 	switch (arg->i) {
 	case 0: dx = -MOVE_CANVAS_STEP; break;
@@ -4720,17 +5176,7 @@ movecanvas(const Arg *arg)
 	case 2: dy = -MOVE_CANVAS_STEP; break;
 	case 3: dy =  MOVE_CANVAS_STEP; break;
 	}
-
-	selmon->canvas[tagidx].cx -= dx;
-	selmon->canvas[tagidx].cy -= dy;
-
-	wl_list_for_each(c, &clients, link) {
-		if (!VISIBLEON(c, selmon))
-			continue;
-		c->geom.x -= dx;
-		c->geom.y -= dy;
-	}
-	zoom_apply(selmon);
+	canvas_pan_mon(selmon, -dx, -dy);
 }
 
 #ifndef WINMOVE_STEP_PX
@@ -4746,7 +5192,7 @@ movewinbykeys(const Arg *arg)
 	Client *c = focustop(selmon);
 	struct wlr_box geo;
 
-	if (!c || !c->mon || c->isfullscreen || c->isfakefullscreen)
+	if (!c || !c->mon || c->isfullscreen)
 		return;
 	if (!c->isfloating)
 		setfloating(c, 1);
@@ -4769,7 +5215,7 @@ resizewinbykeys(const Arg *arg)
 	struct wlr_box geo;
 	int minw, minh;
 
-	if (!c || !c->mon || c->isfullscreen || c->isfakefullscreen)
+	if (!c || !c->mon || c->isfullscreen)
 		return;
 	if (!c->isfloating)
 		setfloating(c, 1);
@@ -4790,7 +5236,7 @@ resizewinbykeys(const Arg *arg)
 void
 movecanvasmouse(const Arg *arg)
 {
-	if (!selmon)
+	if (!selmon || mon_has_fullscreen(selmon))
 		return;
 	if (cursor_mode != CurNormal && cursor_mode != CurPressed)
 		return;
@@ -4865,15 +5311,13 @@ void
 centerwindow(const Arg *arg)
 {
 	Monitor *m;
-	Client *tmp;
-	int tagidx, screen_cx, screen_cy, win_cx, win_cy, dx, dy;
+	int screen_cx, screen_cy, win_cx, win_cy, dx, dy;
 	Client *c = (arg && arg->v) ? (Client *)arg->v : focustop(selmon);
 
 	if (!c || !c->mon)
 		return;
 
 	m = c->mon;
-	tagidx = getcurrenttag(m);
 
 	screen_cx = m->w.x + m->w.width  / 2;
 	screen_cy = m->w.y + m->w.height / 2;
@@ -4885,17 +5329,7 @@ centerwindow(const Arg *arg)
 
 	if (dx == 0 && dy == 0)
 		return;
-	wl_list_for_each(tmp, &clients, link) {
-		if (!VISIBLEON(tmp, m))
-			continue;
-		tmp->geom.x += dx;
-		tmp->geom.y += dy;
-	}
-
-	m->canvas[tagidx].cx += dx;
-	m->canvas[tagidx].cy += dy;
-
-	zoom_apply(m);
+	canvas_pan_mon(m, dx, dy);
 }
 
 double
@@ -4939,17 +5373,27 @@ void
 canvas_shift(Monitor *m, int dx, int dy, int animate)
 {
 	Client *tmp;
-	int tagidx = getcurrenttag(m);
+	int tagidx;
+
+	if (!m || !m->wlr_output->enabled)
+		return;
+	tagidx = getcurrenttag(m);
 
 	wl_list_for_each(tmp, &clients, link) {
-		if (!VISIBLEON(tmp, m))
+		if (!VISIBLEON(tmp, m) || tmp->isfullscreen)
 			continue;
 		tmp->geom.x += dx;
 		tmp->geom.y += dy;
+		if (tmp->ismaximized) {
+			tmp->prev.x += dx;
+			tmp->prev.y += dy;
+		}
 	}
-	m->canvas[tagidx].cx += dx;
-	m->canvas[tagidx].cy += dy;
 
+	if (m->canvas) {
+		m->canvas[tagidx].cx += dx;
+		m->canvas[tagidx].cy += dy;
+	}
 	if (animate && canvasduration > 0.0) {
 		m->pan_from_x = m->pan_off_x - dx;
 		m->pan_from_y = m->pan_off_y - dy;
@@ -4959,7 +5403,6 @@ canvas_shift(Monitor *m, int dx, int dy, int animate)
 		m->pan_anim = 1;
 		wlr_output_schedule_frame(m->wlr_output);
 	}
-
 	zoom_apply(m);
 }
 
@@ -5118,7 +5561,6 @@ inertia_step(Monitor *m)
 		wlr_output_schedule_frame(m->wlr_output);
 }
 
-static Monitor *cin_mon = NULL;
 static int cin_tag, cin_cx, cin_cy;
 static double cin_vx, cin_vy, cin_rx, cin_ry;
 static uint64_t cin_ms;
@@ -5156,7 +5598,6 @@ canvas_inertia_release(Monitor *m)
 void
 canvas_inertia_step(Monitor *m)
 {
-	Client *c;
 	double dt, decay, dx, dy;
 	int mx, my, tagidx;
 
@@ -5189,17 +5630,9 @@ canvas_inertia_step(Monitor *m)
 	cin_ry = dy - my;
 
 	if (mx || my) {
-		wl_list_for_each(c, &clients, link) {
-			if (!VISIBLEON(c, m))
-				continue;
-			c->geom.x += mx;
-			c->geom.y += my;
-		}
-		m->canvas[tagidx].cx += mx;
-		m->canvas[tagidx].cy += my;
+		canvas_pan_mon(m, mx, my);
 		cin_cx = m->canvas[tagidx].cx;
 		cin_cy = m->canvas[tagidx].cy;
-		zoom_apply(m);
 	}
 
 	if (hypot(cin_vx, cin_vy) < inertiaminspeed)
@@ -5218,7 +5651,7 @@ bringintoview(Client *c)
 	if (!c || !c->mon)
 		return;
 
-	m = c->mon;
+	m = selmon ? selmon : c->mon;
 	w = &m->w;
 	g = &c->geom;
 
@@ -5271,9 +5704,9 @@ popup_zoom_commit(struct wl_listener *listener, void *data)
 	Monitor *m;
 	PopupZoomData *pzd = wl_container_of(listener, pzd, commit);
 
-	if (!pzd->client || !pzd->client->mon || !pzd->node)
-		return;
-	if (!pzd->popup->base || !pzd->popup->base->surface->mapped)
+	if (!pzd->client || !pzd->client->mon || !pzd->node || !pzd->popup
+			|| !pzd->popup->parent || !pzd->popup->base
+			|| !pzd->popup->base->surface || !pzd->popup->base->surface->mapped)
 		return;
 
 	c = pzd->client;
@@ -5291,6 +5724,22 @@ popup_zoom_commit(struct wl_listener *listener, void *data)
 		(int)llround(py * s));
 }
 
+static void
+clip_border_rect(struct wlr_scene_rect *r, int rx, int ry, int rw, int rh,
+		int lx0, int ly0, int lx1, int ly1)
+{
+	int x0 = MAX(rx, lx0);
+	int y0 = MAX(ry, ly0);
+	int x1 = MIN(rx + rw, lx1);
+	int y1 = MIN(ry + rh, ly1);
+	if (x1 <= x0 || y1 <= y0) {
+		wlr_scene_rect_set_size(r, 0, 0);
+	} else {
+		wlr_scene_node_set_position(&r->node, x0, y0);
+		wlr_scene_rect_set_size(r, x1 - x0, y1 - y0);
+	}
+}
+
 void
 zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 {
@@ -5298,25 +5747,35 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	Monitor *m;
 	struct wlr_scene_surface *ss;
 	struct wlr_surface *surf;
+	enum wlr_scale_filter_mode fm;
 	double s;
-	int lw, lh;
-
-	(void)sx; (void)sy;
+	int lw, lh, tw, th;
 
 	if (!c || !(m = c->mon) || !buf->buffer)
 		return;
 
-	wlr_scene_buffer_set_filter_mode(buf,
-			zoomnearest ? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR);
+	fm = zoomnearest ? WLR_SCALE_FILTER_NEAREST : WLR_SCALE_FILTER_BILINEAR;
+	if (buf->filter_mode != fm)
+		wlr_scene_buffer_set_filter_mode(buf, fm);
 
 	if (c->isfullscreen) {
-		wlr_scene_buffer_set_dest_size(buf, 0, 0);
+		if (!buf->node.enabled)
+			wlr_scene_node_set_enabled(&buf->node, 1);
+		if (c->zoom_cropped)
+			wlr_scene_buffer_set_source_box(buf, NULL);
+		if (buf->dst_width != 0 || buf->dst_height != 0)
+			wlr_scene_buffer_set_dest_size(buf, 0, 0);
 		return;
 	}
 
 	s = m->zoom_scale;
 	if (fabs(s - 1.0) < 1e-9) {
-		wlr_scene_buffer_set_dest_size(buf, 0, 0);
+		if (!buf->node.enabled)
+			wlr_scene_node_set_enabled(&buf->node, 1);
+		if (c->zoom_cropped)
+			wlr_scene_buffer_set_source_box(buf, NULL);
+		if (buf->dst_width != 0 || buf->dst_height != 0)
+			wlr_scene_buffer_set_dest_size(buf, 0, 0);
 		return;
 	}
 
@@ -5334,6 +5793,7 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 			lh = buf->buffer->height;
 		}
 	} else {
+		surf = NULL;
 		lw = buf->buffer->width;
 		lh = buf->buffer->height;
 	}
@@ -5344,19 +5804,89 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 		int gh      = (int)llround((double)c->geom.height * s);
 		int inner_w = MAX(1, gw - 2 * _bw);
 		int inner_h = MAX(1, gh - 2 * _bw);
+		int is_main = (ss && ss->surface == client_surface(c));
+		int orig_sx = is_main ? (c->scene->node.x + _bw) : sx;
+		int orig_sy = is_main ? (c->scene->node.y + _bw) : sy;
 
-		if (ss && ss->surface == client_surface(c)) {
-			wlr_scene_buffer_set_dest_size(buf, inner_w, inner_h);
-			return;
-		}
-
-		{
+		if (is_main) {
+			tw = inner_w;
+			th = inner_h;
+		} else {
 			double cw = (double)MAX(1, c->geom.width  - 2 * c->bw);
 			double ch = (double)MAX(1, c->geom.height - 2 * c->bw);
-			wlr_scene_buffer_set_dest_size(buf,
-				MAX(1, (int)llround((double)lw * (double)inner_w / cw)),
-				MAX(1, (int)llround((double)lh * (double)inner_h / ch)));
+			tw = MAX(1, (int)llround((double)lw * (double)inner_w / cw));
+			th = MAX(1, (int)llround((double)lh * (double)inner_h / ch));
 		}
+
+		if (c != grabc && !c->span_mons && mons.next != mons.prev
+				&& m->m.width > 0 && m->m.height > 0) {
+			Monitor *o;
+			int bleeds = 0;
+			wl_list_for_each(o, &mons, link) {
+				if (o == m || !o->wlr_output->enabled || o->m.width <= 0 || o->m.height <= 0)
+					continue;
+				if (orig_sx < o->m.x + o->m.width && orig_sx + tw > o->m.x
+						&& orig_sy < o->m.y + o->m.height && orig_sy + th > o->m.y) {
+					bleeds = 1;
+					break;
+				}
+			}
+			if (bleeds) {
+				int vx0 = MAX(orig_sx, m->m.x);
+				int vy0 = MAX(orig_sy, m->m.y);
+				int vx1 = MIN(orig_sx + tw, m->m.x + m->m.width);
+				int vy1 = MIN(orig_sy + th, m->m.y + m->m.height);
+				c->zoom_cropped = 1;
+				if (vx1 <= vx0 || vy1 <= vy0) {
+					if (buf->node.enabled)
+						wlr_scene_node_set_enabled(&buf->node, 0);
+					return;
+				}
+				if (!buf->node.enabled)
+					wlr_scene_node_set_enabled(&buf->node, 1);
+				{
+					struct wlr_fbox fbox;
+					double src_x = 0.0, src_y = 0.0;
+					double src_w = (double)buf->buffer->width;
+					double src_h = (double)buf->buffer->height;
+					int dw = vx1 - vx0, dh = vy1 - vy0;
+					if (surf && surf->current.viewport.has_src) {
+						src_x = surf->current.viewport.src.x;
+						src_y = surf->current.viewport.src.y;
+						src_w = surf->current.viewport.src.width;
+						src_h = surf->current.viewport.src.height;
+					}
+					fbox.x = src_x + (double)(vx0 - orig_sx) * src_w / (double)tw;
+					fbox.y = src_y + (double)(vy0 - orig_sy) * src_h / (double)th;
+					fbox.width  = (double)dw * src_w / (double)tw;
+					fbox.height = (double)dh * src_h / (double)th;
+					if (is_main) {
+						int nx = _bw + (vx0 - orig_sx);
+						int ny = _bw + (vy0 - orig_sy);
+						if (c->scene_surface->node.x != nx || c->scene_surface->node.y != ny)
+							wlr_scene_node_set_position(&c->scene_surface->node, nx, ny);
+					}
+					if (fabs(buf->src_box.x - fbox.x) > 1e-3
+							|| fabs(buf->src_box.y - fbox.y) > 1e-3
+							|| fabs(buf->src_box.width - fbox.width) > 1e-3
+							|| fabs(buf->src_box.height - fbox.height) > 1e-3)
+						wlr_scene_buffer_set_source_box(buf, &fbox);
+					if (buf->dst_width != dw || buf->dst_height != dh)
+						wlr_scene_buffer_set_dest_size(buf, dw, dh);
+				}
+				return;
+			}
+		}
+
+		if (!buf->node.enabled)
+			wlr_scene_node_set_enabled(&buf->node, 1);
+		if (is_main && (c->scene_surface->node.x != _bw || c->scene_surface->node.y != _bw))
+			wlr_scene_node_set_position(&c->scene_surface->node, _bw, _bw);
+		if (c->zoom_cropped)
+			wlr_scene_buffer_set_source_box(buf,
+					(surf && surf->current.viewport.has_src) ? &surf->current.viewport.src : NULL);
+		if (buf->dst_width != tw || buf->dst_height != th)
+			wlr_scene_buffer_set_dest_size(buf, tw, th);
 	}
 }
 
@@ -5366,6 +5896,7 @@ zoom_update_scene_client(Client *c)
 	Monitor *m = c->mon;
 	double s;
 	int gw, gh, w, h, ib, ob, ib_s, ob_s, bw_pos;
+	int sx, sy, should_show;
 
 	if (!m || !client_surface(c)->mapped)
 		return;
@@ -5404,9 +5935,19 @@ zoom_update_scene_client(Client *c)
 	ib_s   = (int)llround((double)ib * s);
 	ob_s   = (int)llround((double)ob * s);
 
-	wlr_scene_node_set_position(&c->scene->node,
-			(int)llround(((double)c->geom.x + m->pan_off_x) * s + m->zoom_pan_x + m->tag_off_x),
-			(int)llround(((double)c->geom.y + m->pan_off_y) * s + m->zoom_pan_y));
+	sx = (int)llround(((double)c->geom.x + m->pan_off_x) * s + m->zoom_pan_x + m->tag_off_x);
+	sy = (int)llround(((double)c->geom.y + m->pan_off_y) * s + m->zoom_pan_y);
+
+	should_show = VISIBLEON(c, m) && c != waiting_geo_client && !c->opening;
+	if (should_show && c != grabc && !c->span_mons && mons.next != mons.prev
+			&& m->m.width > 0 && m->m.height > 0) {
+		if (sx >= m->m.x + m->m.width || sx + gw <= m->m.x
+				|| sy >= m->m.y + m->m.height || sy + gh <= m->m.y)
+			should_show = 0;
+	}
+	wlr_scene_node_set_enabled(&c->scene->node, should_show);
+
+	wlr_scene_node_set_position(&c->scene->node, sx, sy);
 	wlr_scene_node_set_position(&c->scene_surface->node, bw_pos, bw_pos);
 
 	wlr_scene_rect_set_size(c->inner_border[0], MAX(0, gw - 2*ob_s), ib_s);
@@ -5426,8 +5967,83 @@ zoom_update_scene_client(Client *c)
 	wlr_scene_rect_set_size(c->outer_border[3], ob_s, MAX(1, gh - 2*ob_s));
 	wlr_scene_node_set_position(&c->outer_border[3]->node, MAX(0, gw - ob_s), ob_s);
 
-	if (fabs(s - 1.0) >= 1e-9)
+	c->mon_clipped = 0;
+	if (should_show && c != grabc && !c->span_mons && mons.next != mons.prev
+			&& m->m.width > 0 && m->m.height > 0) {
+		Monitor *o;
+		int bleeds = 0;
+		wl_list_for_each(o, &mons, link) {
+			if (o == m || !o->wlr_output->enabled || o->m.width <= 0 || o->m.height <= 0)
+				continue;
+			if (sx < o->m.x + o->m.width && sx + gw > o->m.x
+					&& sy < o->m.y + o->m.height && sy + gh > o->m.y) {
+				bleeds = 1;
+				break;
+			}
+		}
+		if (bleeds) {
+			int lx0 = MAX(sx, m->m.x) - sx;
+			int ly0 = MAX(sy, m->m.y) - sy;
+			int lx1 = MIN(sx + gw, m->m.x + m->m.width) - sx;
+			int ly1 = MIN(sy + gh, m->m.y + m->m.height) - sy;
+			c->mon_clipped = 1;
+
+			clip_border_rect(c->inner_border[0], ob_s, ob_s, MAX(0, gw - 2*ob_s), ib_s, lx0, ly0, lx1, ly1);
+			clip_border_rect(c->inner_border[1], ob_s, MAX(0, gh - ob_s - ib_s), MAX(1, gw - 2*ob_s), ib_s, lx0, ly0, lx1, ly1);
+			clip_border_rect(c->inner_border[2], ob_s, ob_s, ib_s, MAX(0, gh - 2*ob_s), lx0, ly0, lx1, ly1);
+			clip_border_rect(c->inner_border[3], MAX(0, gw - ob_s - ib_s), ob_s, ib_s, MAX(1, gh - 2*ob_s), lx0, ly0, lx1, ly1);
+			clip_border_rect(c->outer_border[0], 0, 0, gw, ob_s, lx0, ly0, lx1, ly1);
+			clip_border_rect(c->outer_border[1], 0, MAX(0, gh - ob_s), gw, ob_s, lx0, ly0, lx1, ly1);
+			clip_border_rect(c->outer_border[2], 0, ob_s, ob_s, MAX(0, gh - 2*ob_s), lx0, ly0, lx1, ly1);
+			clip_border_rect(c->outer_border[3], MAX(0, gw - ob_s), ob_s, ob_s, MAX(1, gh - 2*ob_s), lx0, ly0, lx1, ly1);
+
+			if (fabs(s - 1.0) < 1e-9) {
+				struct wlr_box clip;
+				int cx0, cy0, cx1, cy1;
+				client_get_clip(c, &clip);
+				cx0 = MAX(0, lx0 - bw_pos);
+				cy0 = MAX(0, ly0 - bw_pos);
+				cx1 = MIN(clip.width, lx1 - bw_pos);
+				cy1 = MIN(clip.height, ly1 - bw_pos);
+				if (cx1 <= cx0 || cy1 <= cy0) {
+					wlr_scene_node_set_enabled(&c->scene_surface->node, 0);
+				} else {
+					wlr_scene_node_set_enabled(&c->scene_surface->node, 1);
+					clip.x += cx0;
+					clip.y += cy0;
+					clip.width = cx1 - cx0;
+					clip.height = cy1 - cy0;
+					client_apply_clip(c, &clip);
+				}
+			} else {
+				wlr_scene_node_set_enabled(&c->scene_surface->node, 1);
+			}
+		} else {
+			wlr_scene_node_set_enabled(&c->scene_surface->node, 1);
+			if (fabs(s - 1.0) < 1e-9) {
+				struct wlr_box clip;
+				client_get_clip(c, &clip);
+				client_apply_clip(c, &clip);
+			}
+		}
+	} else {
+		wlr_scene_node_set_enabled(&c->scene_surface->node, 1);
+		if (fabs(s - 1.0) < 1e-9) {
+			struct wlr_box clip;
+			client_get_clip(c, &clip);
+			client_apply_clip(c, &clip);
+		}
+	}
+
+	if (fabs(s - 1.0) >= 1e-9) {
+		struct wlr_box clip;
+		client_get_clip(c, &clip);
+		client_apply_clip(c, &clip);
 		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
+	} else if (c->zoom_cropped) {
+		wlr_scene_node_for_each_buffer(&c->scene->node, zoom_scale_buffers, c);
+		c->zoom_cropped = 0;
+	}
 }
 
 void
@@ -5450,14 +6066,15 @@ zoom_apply(Monitor *m)
 
 	if (m->zoom_popups_dirty && m->zoom_anim_t >= 1.0) {
 		double inv_s = 1.0 / m->zoom_scale;
-		double vis_x = -m->zoom_pan_x * inv_s;
-		double vis_y = -m->zoom_pan_y * inv_s;
+		double vis_x = ((double)m->m.x - m->zoom_pan_x) * inv_s;
+		double vis_y = ((double)m->m.y - m->zoom_pan_y) * inv_s;
 		double vis_w = (double)m->m.width  * inv_s;
 		double vis_h = (double)m->m.height * inv_s;
 		wl_list_for_each(pzd, &popup_zoom_list, link) {
 			Client *pc;
 			struct wlr_box pbox;
-			if (!pzd->client || pzd->client->mon != m)
+			if (!pzd->client || pzd->client->mon != m
+					|| !pzd->popup || !pzd->popup->parent || !pzd->popup->base)
 				continue;
 			pc = pzd->client;
 			pbox.x      = (int)llround(vis_x) - pc->geom.x;
@@ -5482,8 +6099,10 @@ zoom_frame(Monitor *m)
 	end_pan_x = m->zoom_anchor_fx - m->zoom_anchor_lx * target_s;
 	end_pan_y = m->zoom_anchor_fy - m->zoom_anchor_ly * target_s;
 
-	m->zoom_anim_t += 1.0 / (zoomduration *
-		((double)m->wlr_output->current_mode->refresh / 1000.0));
+	if (zoomduration > 0.0)
+		m->zoom_anim_t = (double)(lilith_monotonic_ms() - m->zoom_start_ms) / (zoomduration * 1000.0);
+	else
+		m->zoom_anim_t = 1.0;
 	if (m->zoom_anim_t > 1.0)
 		m->zoom_anim_t = 1.0;
 
@@ -5507,11 +6126,39 @@ zoom_frame(Monitor *m)
 		wlr_output_schedule_frame(m->wlr_output);
 }
 
+static void
+zoom_start_mon(Monitor *m, double fx, double fy, double lx, double ly, double new_s)
+{
+	if (!m || !m->wlr_output->enabled)
+		return;
+	m->zoom_anchor_fx = fx;
+	m->zoom_anchor_fy = fy;
+	m->zoom_anchor_lx = lx;
+	m->zoom_anchor_ly = ly;
+	m->zoom_target    = new_s;
+	if (!animatezoom) {
+		m->zoom_scale = new_s;
+		m->zoom_pan_x = fx - lx * new_s;
+		m->zoom_pan_y = fy - ly * new_s;
+		m->zoom_anim_t = 1.0;
+		m->zoom_popups_dirty = 1;
+		zoom_apply(m);
+	} else {
+		m->zoom_start_scale = m->zoom_scale;
+		m->zoom_start_pan_x = m->zoom_pan_x;
+		m->zoom_start_pan_y = m->zoom_pan_y;
+		m->zoom_start_ms = lilith_monotonic_ms();
+		m->zoom_anim_t = 0.0;
+		m->zoom_popups_dirty = 1;
+		wlr_output_schedule_frame(m->wlr_output);
+	}
+}
+
 void
 zoom(const Arg *arg)
 {
-	double old_s, delta, new_s, fx, fy;
-	if (!selmon)
+	double old_s, delta, new_s, fx, fy, lx, ly;
+	if (!selmon || mon_has_fullscreen(selmon))
 		return;
 
 	old_s = selmon->zoom_scale;
@@ -5523,28 +6170,10 @@ zoom(const Arg *arg)
 
 	fx = selmon->w.x + selmon->w.width  / 2.0;
 	fy = selmon->w.y + selmon->w.height / 2.0;
+	lx = (fx - selmon->zoom_pan_x) / old_s;
+	ly = (fy - selmon->zoom_pan_y) / old_s;
 
-	selmon->zoom_anchor_fx = fx;
-	selmon->zoom_anchor_fy = fy;
-	selmon->zoom_anchor_lx = (fx - selmon->zoom_pan_x) / old_s;
-	selmon->zoom_anchor_ly = (fy - selmon->zoom_pan_y) / old_s;
-	selmon->zoom_target    = new_s;
-
-	if (!animatezoom) {
-		selmon->zoom_scale = new_s;
-		selmon->zoom_pan_x = fx - selmon->zoom_anchor_lx * new_s;
-		selmon->zoom_pan_y = fy - selmon->zoom_anchor_ly * new_s;
-		selmon->zoom_anim_t = 1.0;
-		selmon->zoom_popups_dirty = 1;
-		zoom_apply(selmon);
-	} else {
-		selmon->zoom_start_scale = old_s;
-		selmon->zoom_start_pan_x = selmon->zoom_pan_x;
-		selmon->zoom_start_pan_y = selmon->zoom_pan_y;
-		selmon->zoom_anim_t = 0.0;
-		selmon->zoom_popups_dirty = 1;
-		wlr_output_schedule_frame(selmon->wlr_output);
-	}
+	zoom_start_mon(selmon, fx, fy, lx, ly, new_s);
 }
 
 #ifndef ZOOMFIT_MARGIN
@@ -5559,7 +6188,7 @@ zoomfit(const Arg *arg)
 	int have = 0, x1 = 0, y1 = 0, x2 = 0, y2 = 0, dx, dy;
 	double old_s, bw, bh, new_s, fx, fy, lx, ly;
 
-	if (!m)
+	if (!m || mon_has_fullscreen(m))
 		return;
 
 	wl_list_for_each(c, &clients, link) {
@@ -5607,62 +6236,21 @@ zoomfit(const Arg *arg)
 	if (dx != 0 || dy != 0)
 		canvas_shift(m, dx, dy, animatecanvas);
 
-	m->zoom_anchor_fx = fx;
-	m->zoom_anchor_fy = fy;
-	m->zoom_anchor_lx = lx;
-	m->zoom_anchor_ly = ly;
-	m->zoom_target    = new_s;
-
-	if (!animatezoom) {
-		m->zoom_scale = new_s;
-		m->zoom_pan_x = fx - lx * new_s;
-		m->zoom_pan_y = fy - ly * new_s;
-		m->zoom_anim_t = 1.0;
-		m->zoom_popups_dirty = 1;
-		zoom_apply(m);
-	} else {
-		m->zoom_start_scale = old_s;
-		m->zoom_start_pan_x = m->zoom_pan_x;
-		m->zoom_start_pan_y = m->zoom_pan_y;
-		m->zoom_anim_t = 0.0;
-		m->zoom_popups_dirty = 1;
-		wlr_output_schedule_frame(m->wlr_output);
-	}
+	zoom_start_mon(m, fx, fy, lx, ly, new_s);
 }
 
 void
 zoomreset(const Arg *arg)
 {
-	double old_s, fx, fy;
+	double fx, fy;
 
-	if (!selmon)
+	if (!selmon || mon_has_fullscreen(selmon))
 		return;
 
-	old_s = selmon->zoom_scale;
 	fx = selmon->w.x + selmon->w.width  / 2.0;
 	fy = selmon->w.y + selmon->w.height / 2.0;
 
-	selmon->zoom_anchor_fx = fx;
-	selmon->zoom_anchor_fy = fy;
-	selmon->zoom_anchor_lx = fx;
-	selmon->zoom_anchor_ly = fy;
-	selmon->zoom_target    = 1.0;
-
-	if (!animatezoom) {
-		selmon->zoom_scale = 1.0;
-		selmon->zoom_pan_x = fx - selmon->zoom_anchor_lx * 1.0;
-		selmon->zoom_pan_y = fy - selmon->zoom_anchor_ly * 1.0;
-		selmon->zoom_anim_t = 1.0;
-		selmon->zoom_popups_dirty = 1;
-		zoom_apply(selmon);
-	} else {
-		selmon->zoom_start_scale = old_s;
-		selmon->zoom_start_pan_x = selmon->zoom_pan_x;
-		selmon->zoom_start_pan_y = selmon->zoom_pan_y;
-		selmon->zoom_anim_t = 0.0;
-		selmon->zoom_popups_dirty = 1;
-		wlr_output_schedule_frame(selmon->wlr_output);
-	}
+	zoom_start_mon(selmon, fx, fy, fx, fy, 1.0);
 }
 
 void
@@ -5713,6 +6301,7 @@ void
 spawnregion_finish(void)
 {
 	int x, y, w, h;
+	Monitor *target_mon;
 
 	if (spawnregion_rect)
 		wlr_scene_node_set_enabled(&spawnregion_rect->node, 0);
@@ -5729,13 +6318,18 @@ spawnregion_finish(void)
 	cursor_mode = CurNormal;
 	wlr_cursor_set_xcursor(cursor, cursor_mgr, "default");
 
-	if (selmon) {
-		double s = selmon->zoom_scale;
+	target_mon = spawnregion_mon ? spawnregion_mon : selmon;
+	spawnregion_mon = NULL;
+	if (target_mon)
+		selmon = target_mon;
+
+	if (target_mon) {
+		double s = target_mon->zoom_scale;
 		if (fabs(s) >= 1e-9 && fabs(s - 1.0) >= 1e-9) {
-			double lx1 = (spawnregion_x1 - selmon->zoom_pan_x) / s;
-			double ly1 = (spawnregion_y1 - selmon->zoom_pan_y) / s;
-			double lx2 = (spawnregion_x2 - selmon->zoom_pan_x) / s;
-			double ly2 = (spawnregion_y2 - selmon->zoom_pan_y) / s;
+			double lx1 = (spawnregion_x1 - target_mon->zoom_pan_x) / s;
+			double ly1 = (spawnregion_y1 - target_mon->zoom_pan_y) / s;
+			double lx2 = (spawnregion_x2 - target_mon->zoom_pan_x) / s;
+			double ly2 = (spawnregion_y2 - target_mon->zoom_pan_y) / s;
 			x = (int)MIN(lx1, lx2);
 			y = (int)MIN(ly1, ly2);
 			w = (int)fabs(lx2 - lx1);
@@ -5751,9 +6345,13 @@ coords_done:
 
 	if (w < 10 || h < 10) {
 		if (waiting_geo_client) {
-			wlr_scene_node_set_enabled(&waiting_geo_client->scene->node, 1);
-			focusclient(waiting_geo_client, 1);
+			Client *wc = waiting_geo_client;
 			waiting_geo_client = NULL;
+			if (target_mon && wc->mon != target_mon)
+				setmon(wc, target_mon, target_mon->tagset[target_mon->seltags]);
+			wlr_scene_node_set_enabled(&wc->scene->node, 1);
+			arrange(wc->mon);
+			focusclient(wc, 1);
 		}
 		return;
 	}
@@ -5765,15 +6363,46 @@ coords_done:
 	has_pending_spawn_geo    = 1;
 
 	if (waiting_geo_client) {
-		if (selmon)
-			waiting_geo_client->tags = selmon->tagset[selmon->seltags];
-		waiting_geo_client->isfloating = 1;
-		resize(waiting_geo_client, pending_spawn_geo, 0);
-		wlr_scene_node_set_enabled(&waiting_geo_client->scene->node, 1);
-		focusclient(waiting_geo_client, 1);
-
+		Client *wc = waiting_geo_client;
+		Monitor *oldmon = wc->mon;
 		waiting_geo_client = NULL;
 		has_pending_spawn_geo = 0;
+		wc->isfloating = 1;
+		if (target_mon) {
+			wc->mon = target_mon;
+			wc->tags = target_mon->tagset[target_mon->seltags];
+			if (oldmon != target_mon) {
+				if (client_surface(wc))
+					client_set_scale(client_surface(wc), target_mon->wlr_output->scale);
+				if (oldmon)
+					arrange(oldmon);
+			}
+			{
+				int tagidx = getcurrenttag(target_mon);
+				wc->home_cx = target_mon->canvas[tagidx].cx;
+				wc->home_cy = target_mon->canvas[tagidx].cy;
+			}
+		}
+		wc->prev = pending_spawn_geo;
+		{
+			Monitor *om;
+			int cnt = 0;
+			wl_list_for_each(om, &mons, link) {
+				if (!om->wlr_output->enabled || om->m.width <= 0 || om->m.height <= 0)
+					continue;
+				if (pending_spawn_geo.x < om->m.x + om->m.width
+						&& pending_spawn_geo.x + pending_spawn_geo.width > om->m.x
+						&& pending_spawn_geo.y < om->m.y + om->m.height
+						&& pending_spawn_geo.y + pending_spawn_geo.height > om->m.y)
+					cnt++;
+			}
+			wc->span_mons = (cnt > 1);
+		}
+		resize(wc, pending_spawn_geo, 0);
+		wlr_scene_node_set_enabled(&wc->scene->node, 1);
+		if (wc->mon)
+			arrange(wc->mon);
+		focusclient(wc, 1);
 	}
 }
 

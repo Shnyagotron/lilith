@@ -10,7 +10,8 @@ static const double tablet_area[4] 		   = { 0.4,  0.4,  0.4,   0.4 };  /* used p
  * XKB keymap. Other fields (.rules, .model, .variant, .options) can be
  * added; several layouts are comma-separated, e.g. .layout = "us,ru". */
 static const struct xkb_rule_names xkb_rules = {
-	.layout = "us",
+	.layout = "us,ua",
+	.options = "grp:alt_shift_toggle",
 };
 
 static const int repeat_rate = 25;  /* key repeats per second */

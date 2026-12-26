@@ -846,6 +846,8 @@ bar_draw_text(BarCtx *k, int start, int len, const char *txt, int sch)
 	}
 }
 
+static void bar_hanim_apply(Monitor *m);
+
 static void
 bar_draw(Monitor *m)
 {
@@ -854,9 +856,10 @@ bar_draw(Monitor *m)
 	BarSlot slots[BAR_MAXSLOTS];
 	pixman_image_t *img, *strip = NULL;
 	Client *c;
-	int horiz, up, rot, L, T, Sw, Sh, b, ms, me, i, j, n;
+	int horiz, up, rot, L, T, Sw, Sh, b, ms, me, i, j, n, span, base_L, want_L;
 	int ns = 0, nflex = 0, fixed = 0, flexspace, pos, nvis = 0, fi = 0;
 	int showmods, showstatus, nl = 1, fh, sepw;
+	int status_idx = -1, left_w = 0, right_w = 0, mid_w = 0, need_linear, need_center;
 
 	if (!bar_font || !m->bar_scene || !m->bar_vis || m->bar_area.width <= 0)
 		return;
@@ -865,26 +868,15 @@ bar_draw(Monitor *m)
 	rot = bar_rot(m);
 	b = barborderpx;
 	fh = bar_font->height;
-	L = horiz ? m->bar_area.width : m->bar_area.height;
 	T = horiz ? m->bar_area.height : m->bar_area.width;
-	Sw = up ? T : L;
-	Sh = up ? L : T;
-	if (rot && !(strip = bar_scratch(m, L, T)))
-		return;
-	if (!(bb = bar_getbuf(m, m->bar_area.width, m->bar_area.height)))
-		return;
-	img = rot ? strip : bb->image;
 
 	memset(&k, 0, sizeof(k));
 	k.m = m;
-	k.img = img;
 	k.up = up;
 	k.edge_start = bar_edge_start(m);
 	k.cs = b;
 	k.ct = T - 2 * b;
 	wl_list_for_each(c, &clients, link) {
-		if (c->mon != m)
-			continue;
 		k.occ |= c->tags;
 		if (c->isurgent)
 			k.urg |= c->tags;
@@ -897,15 +889,12 @@ bar_draw(Monitor *m)
 	memset(m->bar_tagx, 0, sizeof(m->bar_tagx));
 	memset(m->bar_tagw, 0, sizeof(m->bar_tagw));
 	m->bar_statusx = m->bar_statusw = 0;
-
-	if (b > 0)
-		bar_rect(img, 0, 0, Sw, Sh, barcolors[SchemeBorder][1]);
-	bar_rect(img, b, b, Sw - 2 * b, Sh - 2 * b, barcolors[SchemeBar][1]);
+	m->bar_themekeyx = m->bar_themekeyw = 0;
 
 	for (i = 0; i < TAGCOUNT; i++) {
 		uint32_t bit = 1u << i;
 		k.tl[i] = 0;
-		if (bartaghideempty && !((k.occ | k.tagset | k.urg) & bit))
+		if (bartaghideempty && i >= 5 && !((k.occ | k.tagset | k.urg) & bit))
 			continue;
 		k.tl[i] = bar_taglen(m, i);
 		nvis++;
@@ -951,6 +940,8 @@ bar_draw(Monitor *m)
 		slots[ns].type = type;
 		slots[ns].len = len;
 		slots[ns].flex = flex;
+		if (type == BarModStatus)
+			status_idx = ns;
 		ns++;
 		if (flex)
 			nflex++;
@@ -972,8 +963,94 @@ bar_draw(Monitor *m)
 		fixed += slots[j].gap;
 	}
 
+	/* Auto-expand bar length up to monitor span so modules never overlap. */
+	span = horiz ? m->m.width - barmargin[1] - barmargin[3]
+			: m->m.height - barmargin[0] - barmargin[2];
+	if (span < 1)
+		span = 1;
+	base_L = barlength > 0 ? barlength : barlengthpct > 0 ? span * barlengthpct / 100 : span;
+	base_L = bar_imax(1, bar_imin(base_L, span));
+	need_linear = fixed + 2 * (b + barpad);
+	need_center = need_linear;
+	if (status_idx >= 0) {
+		mid_w = slots[status_idx].len;
+		for (j = 0; j < status_idx; j++)
+			if (!slots[j].flex)
+				left_w += slots[j].len + slots[j].gap;
+		for (j = status_idx + 1; j < ns; j++)
+			if (!slots[j].flex)
+				right_w += slots[j].len + slots[j].gap;
+		need_center = 2 * bar_imax(left_w, right_w) + mid_w + 2 * (b + barpad);
+	}
+	want_L = bar_imax(base_L, bar_imax(need_linear, need_center));
+	want_L = bar_imax(1, bar_imin(want_L, span));
+
+	L = horiz ? m->bar_area.width : m->bar_area.height;
+	if (want_L != L) {
+		int off = baralign == BarAlignCenter ? (span - want_L) / 2
+			: baralign == BarAlignEnd ? span - want_L : 0;
+		if (horiz) {
+			m->bar_area.x = m->m.x + barmargin[3] + off;
+			m->bar_area.width = want_L;
+		} else {
+			m->bar_area.y = m->m.y + barmargin[0] + off;
+			m->bar_area.height = want_L;
+		}
+		L = want_L;
+		bar_hanim_apply(m);
+	}
+
+	Sw = up ? T : L;
+	Sh = up ? L : T;
+	if (rot && !(strip = bar_scratch(m, L, T)))
+		return;
+	if (!(bb = bar_getbuf(m, m->bar_area.width, m->bar_area.height)))
+		return;
+	img = rot ? strip : bb->image;
+	k.img = img;
+
+	if (b > 0)
+		bar_rect(img, 0, 0, Sw, Sh, barcolors[SchemeBorder][1]);
+	bar_rect(img, b, b, Sw - 2 * b, Sh - 2 * b, barcolors[SchemeBar][1]);
+
 	ms = b + barpad;
 	me = (up ? Sh : Sw) - b - barpad;
+
+	/* If content still exceeds full monitor width, tighten gaps then drop trailing modules. */
+	if (fixed > me - ms && ns > 1) {
+		int new_gap = bar_imin(barmodulegap, 2);
+		fixed = 0;
+		for (j = 0; j < ns; j++) {
+			if (!slots[j].flex)
+				fixed += slots[j].len;
+			if (j + 1 < ns) {
+				slots[j].gap = new_gap + (slots[j].sep ? sepw : 0);
+				fixed += slots[j].gap;
+			}
+		}
+		while (fixed > me - ms && ns > 1) {
+			int drop = -1;
+			for (j = ns - 1; j >= 0; j--) {
+				if (!slots[j].flex && slots[j].type != BarModTags
+						&& slots[j].type != BarModStatus) {
+					drop = j;
+					break;
+				}
+			}
+			if (drop < 0)
+				break;
+			fixed -= slots[drop].len + slots[drop].gap;
+			if (drop == ns - 1 && drop > 0) {
+				fixed -= slots[drop - 1].gap;
+				slots[drop - 1].gap = 0;
+				slots[drop - 1].sep = 0;
+			}
+			for (j = drop; j + 1 < ns; j++)
+				slots[j] = slots[j + 1];
+			ns--;
+		}
+	}
+
 	flexspace = bar_imax(0, (me - ms) - fixed);
 	pos = ms;
 	if (!nflex && flexspace > 0)
@@ -1020,11 +1097,38 @@ bar_draw(Monitor *m)
 			break;
 		case BarModSpacer:
 			break;
-		case BarModStatus:
-			bar_draw_text(&k, slots[j].start, slots[j].len, bar_status, SchemeStatus);
-			m->bar_statusx = slots[j].start;
+		case BarModTheme: {
+			bar_draw_text(&k, slots[j].start, slots[j].len, "◐", SchemeLayout);
+			m->bar_themekeyx = slots[j].start;
+			m->bar_themekeyw = slots[j].len;
+			break;
+		}
+		case BarModStatus: {
+			int min_cx = ms, max_cx = me - slots[j].len, cx;
+			for (i = j - 1; i >= 0; i--) {
+				if (!slots[i].flex) {
+					min_cx = slots[i].start + slots[i].len + slots[i].gap;
+					break;
+				}
+			}
+			for (i = j + 1; i < ns; i++) {
+				if (!slots[i].flex) {
+					max_cx = slots[i].start - slots[j].gap - slots[j].len;
+					break;
+				}
+			}
+			cx = ((up ? Sh : Sw) - slots[j].len) / 2;
+			if (max_cx < min_cx)
+				cx = slots[j].start;
+			else {
+				if (cx < min_cx) cx = min_cx;
+				if (cx > max_cx) cx = max_cx;
+			}
+			bar_draw_text(&k, cx, slots[j].len, bar_status, SchemeStatus);
+			m->bar_statusx = cx;
 			m->bar_statusw = slots[j].len;
 			break;
+		}
 		default:
 			bar_draw_text(&k, slots[j].start, slots[j].len,
 					bar_modtxt[slots[j].type], bar_modsch[slots[j].type]);
@@ -1287,6 +1391,15 @@ bar_click(Monitor *m, double cx, double cy, unsigned int button, uint32_t mods)
 			&& u < m->bar_statusx + m->bar_statusw)
 		click = ClkStatus;
 
+	if (button == BTN_LEFT && m->bar_themekeyw > 0 && u >= m->bar_themekeyx
+			&& u < m->bar_themekeyx + m->bar_themekeyw) {
+		if (fork() == 0) {
+			setsid();
+			execl("/bin/sh", "/bin/sh", "-c", "$HOME/.local/bin/theme-toggle", NULL);
+			_exit(0);
+		}
+		return;
+	}
 	for (b = buttons; b < END(buttons); b++) {
 		if (b->click == click && b->button == button && b->func
 				&& CLEANMASK(mods) == CLEANMASK(b->mod)) {
@@ -1454,8 +1567,23 @@ bar_upd_cpu(void)
 	have = 1;
 	if (pct > 100)
 		pct = 100;
-	bar_format(t, sizeof(t), barfmt_cpu, baricon_cpu, pct, NULL, 0, 0);
-	return bar_setmod(BarModCpu, pct >= barcpuwarn ? SchemeCpuWarn : SchemeCpu, t);
+	static int hist[8];
+	static const char *blk[8] = {
+		"\xe2\x96\x81", "\xe2\x96\x82", "\xe2\x96\x83", "\xe2\x96\x84",
+		"\xe2\x96\x85", "\xe2\x96\x86", "\xe2\x96\x87", "\xe2\x96\x88"
+	};
+	memmove(hist, hist + 1, sizeof(hist) - sizeof(hist[0]));
+	hist[7] = pct;
+	char g[64] = "";
+	size_t off = 0;
+	for (int i = 0; i < 8; i++) {
+		int lvl = hist[i] * 7 / 100;
+		if (lvl < 0) lvl = 0;
+		if (lvl > 7) lvl = 7;
+		off += (size_t)snprintf(g + off, sizeof(g) - off, "%s", blk[lvl]);
+	}
+	snprintf(g + off, sizeof(g) - off, " %d%%", pct);
+	return bar_setmod(BarModCpu, pct >= barcpuwarn ? SchemeCpuWarn : SchemeCpu, g);
 }
 
 static int
@@ -1639,7 +1767,7 @@ bar_layout_update(struct wlr_keyboard *kb)
 	else
 		name = xkb_keymap_layout_get_name(kb->keymap, idx);
 	bar_format(t, sizeof(t), barfmt_layout, baricon_layout, (int)idx, name, 0, 0);
-	if (bar_setmod(BarModLayout, SchemeLayout, t))
+	if (bar_setmod(BarModTheme, SchemeLayout, "◐"), bar_setmod(BarModLayout, SchemeLayout, t))
 		bar_draw_all();
 }
 

@@ -128,8 +128,8 @@ client_get_clip(Client *c, struct wlr_box *clip)
 	*clip = (struct wlr_box){
 		.x = 0,
 		.y = 0,
-		.width = c->geom.width - c->bw,
-		.height = c->geom.height - c->bw,
+		.width = MAX(1, c->geom.width - 2 * (int)c->bw),
+		.height = MAX(1, c->geom.height - 2 * (int)c->bw),
 	};
 
 #ifdef XWAYLAND

@@ -15,7 +15,7 @@
 #include "stb_image.h"
 #pragma GCC diagnostic pop
 
-#define WP_MAXSIDE 8192
+#define WP_MAXSIDE 2048
 
 typedef struct {
 	struct wlr_buffer base;
@@ -141,9 +141,107 @@ wp_load(const char *path)
 	return &b->base;
 }
 
+static void wallpaper_update(Monitor *m);
+
+static void bar_draw_all(void);
+
+static void
+lilith_reload_colors(void)
+{
+	char path[512];
+	const char *home = getenv("HOME");
+	FILE *f;
+	unsigned int bg, fg, dim, acc, unfoc;
+
+	if (!home)
+		return;
+	snprintf(path, sizeof(path), "%s/.cache/lilith_colors", home);
+	if (!(f = fopen(path, "r")))
+		return;
+	if (fscanf(f, "%x %x %x %x %x", &bg, &fg, &dim, &acc, &unfoc) == 5) {
+		barcolors[SchemeNorm][0] = dim;
+		barcolors[SchemeNorm][1] = bg;
+		barcolors[SchemeSel][0] = fg;
+		barcolors[SchemeSel][1] = bg;
+		barcolors[SchemeSel][2] = acc;
+		barcolors[SchemeOcc][0] = fg;
+		barcolors[SchemeOcc][1] = bg;
+		barcolors[SchemeOcc][2] = dim;
+		barcolors[SchemeBar][0] = fg;
+		barcolors[SchemeBar][1] = bg;
+		barcolors[SchemeStatus][0] = fg;
+		barcolors[SchemeVolume][0] = acc;
+		barcolors[SchemeBattery][0] = fg;
+		barcolors[SchemeLayout][0] = fg;
+		barcolors[SchemeCpu][0] = fg;
+		barcolors[SchemeRam][0] = fg;
+		float f_acc[4] = COLOR(acc);
+		float f_unf[4] = COLOR(unfoc);
+		memcpy(focused_outer_border_color, f_acc, sizeof(f_acc));
+		memcpy(unfocused_outer_border_color, f_unf, sizeof(f_unf));
+		unsigned int sp = (acc & 0xffffff00u) | 0x40u;
+		float f_sp[4] = COLOR(sp);
+		Client *c;
+		Client *sel = focustop(selmon);
+		memcpy(spawnregion_color, f_sp, sizeof(f_sp));
+		wl_list_for_each(c, &clients, link) {
+			if (!client_surface(c) || !client_surface(c)->mapped || client_is_unmanaged(c))
+				continue;
+			if (c->isurgent)
+				client_set_border_color(c, urgent_inner_border_color, urgent_outer_border_color);
+			else if (c == sel)
+				client_set_border_color(c, focused_inner_border_color, focused_outer_border_color);
+			else
+				client_set_border_color(c, unfocused_inner_border_color, unfocused_outer_border_color);
+		}
+	}
+	fclose(f);
+	bar_draw_all();
+}
+
+static void
+wallpaper_reload(void)
+{
+	lilith_reload_colors();
+	Monitor *m;
+	struct wlr_buffer *nb;
+
+	if (!wallpaper_path || !*wallpaper_path)
+		return;
+	nb = wp_load(wallpaper_path);
+	if (!nb)
+		return;
+	if (wp_image)
+		wlr_buffer_drop(wp_image);
+	wp_image = nb;
+	wl_list_for_each(m, &mons, link) {
+		if (m->wp_img) {
+			wlr_scene_node_destroy(&m->wp_img->node);
+			m->wp_img = NULL;
+		}
+		if (m->wp_bg && (m->wp_img = wlr_scene_buffer_create(wallpaper_layer, wp_image)))
+			wlr_scene_buffer_set_filter_mode(m->wp_img, WLR_SCALE_FILTER_BILINEAR);
+		m->wp_valid = 0;
+		m->wp_warned = 0;
+		wallpaper_update(m);
+		if (m->wlr_output)
+			wlr_output_schedule_frame(m->wlr_output);
+	}
+}
+
+static int
+wallpaper_sig_reload(int signo, void *data)
+{
+	(void)signo;
+	(void)data;
+	wallpaper_reload();
+	return 0;
+}
+
 static void
 wallpaper_init(void)
 {
+	wl_event_loop_add_signal(event_loop, SIGUSR1, wallpaper_sig_reload, NULL);
 	if (!wallpaper_path || !*wallpaper_path)
 		return;
 	wp_image = wp_load(wallpaper_path);
@@ -246,9 +344,12 @@ wallpaper_update(Monitor *m)
 	ph = (double)mb->height * sc;
 
 	if (wallpaper_mode == 1) {
-		s = pow(zoom, wallpaper_zoom_strength);
+		double fit = MAX(pw / iw, ph / ih);
+		double min_s = fit * 1.10;
+		double base = fit * 1.28;
+		s = base * pow(zoom, wallpaper_zoom_strength);
 		if (wallpaper_edge)
-			s = MAX(s, MAX(pw / iw, ph / ih));
+			s = MAX(s, min_s);
 		kx = ky = s;
 		wp_warn_small(m, pw, ph);
 	} else {
