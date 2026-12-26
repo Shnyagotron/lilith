@@ -61,6 +61,28 @@ make clean && make
 doas make install   # or: sudo make install
 ```
 
+### Runtime / Rice Apps (used by default keybindings & scripts)
+
+- **Chimera Linux**:
+  ```sh
+  doas apk add foot yazi wmenu swayimg mpv ffmpeg python \
+    grim slurp wf-recorder wl-clipboard cliphist \
+    mpd rmpc btop wireplumber brightnessctl \
+    xdg-desktop-portal xdg-desktop-portal-wlr \
+    wlr-randr kanshi wdisplays firefox
+  ```
+- **Arch-based** (official repos + AUR):
+  ```sh
+  sudo pacman -S --needed foot yazi wmenu swayimg mpv ffmpeg python \
+    grim slurp wf-recorder wl-clipboard cliphist \
+    mpd rmpc btop wireplumber brightnessctl \
+    xdg-desktop-portal xdg-desktop-portal-wlr \
+    wlr-randr kanshi wdisplays libva-utils \
+    ttf-nerd-fonts-symbols otf-font-awesome \
+    firefox telegram-desktop
+  yay -S --needed mpvpaper xdg-desktop-portal-termfilechooser tty-clock
+  ```
+
 On startup, `run()` automatically executes `~/.local/bin/lilith-autostart` (provided in [lilith-dotfiles](https://github.com/Shnyagotron/lilith-dotfiles)).
 
 ## Configuration
