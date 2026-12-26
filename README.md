@@ -1,97 +1,96 @@
-# lilith
+# lilith (Shnyagotron's fork)
 
-a wlroots-based wayland compositor. no tiling layout, no rules engine — you
-get an endless canvas and windows just float on top of it wherever you drop
-them. the canvas itself can be panned and zoomed, so you can spread stuff out
-across a huge desktop and zoom out to look at it all, like a whiteboard.
+A minimalist, suckless-style **wlroots-0.20** Wayland compositor in pure C with an **infinite/zoomable canvas** per monitor, built-in `fcft`/`pixman` status bar, dynamic daemonless theming, and multi-monitor improvements.
 
-screenshots of it in daily use are over in the dotfiles of
-[ceapeapea](https://github.com/ceapeapea/lilith-dotfiles), who also rices it
-and contributes fixes back here.
+Companion dotfiles, scripts, and theming live in **[Shnyagotron/lilith-dotfiles](https://github.com/Shnyagotron/lilith-dotfiles)**.
 
-## what it does
+## What's New in This Fork
 
-- floating windows on an infinite canvas: drag things wherever, pan the whole
-  view with the mouse, throw a window and it keeps sliding for a bit (inertia)
-- double borders: every window has a separate inner and outer border, each
-  with its own width and color, plus dedicated variants for focused / urgent /
-  unfocused — so you can do subtle stacked outlines or just one plain border
-- the canvas zooms with the scroll wheel, and all the animations (tag switch,
-  window open/close, zoom) follow the current zoom level so nothing looks off
-- `zoomfit` (win+z): zooms so every open window fits on the screen at once.
-  mostly used right before taking a screenshot
-- magnet snapping while dragging — windows stick to each other's edges and to
-  the screen edges, with some positioning logic that keeps a dragged window in
-  line with its snapped neighbours
-- a built-in status bar (tags, clock, volume, brightness, battery, cpu, ram,
-  temperature, keyboard layout). it can sit on any screen edge, can be
-  transparent or opaque, hides with an animation, and has its own tag
-  switching animation. drawn with fcft/pixman, needs no extra daemon
-- **spawn region**: drag a rectangle on the empty canvas and the new window
-  opens inside it. you can pick how it looks in config — outline, filled, or
-  invisible (SPAWNREGION_STYLE in config_appearance.h)
-- by default every tag shares one canvas view; flip `TAG_KEEP_VIEW` in
-  `config_animation.h` if you'd rather have each tag remember its own spot
-- keyboard layouts (us/ru etc.) with a layout indicator in the bar, proper
-  graphics tablet support (pen maps to the window under it), and XWayland for
-  the occasional non-wayland thing
+- **wlroots-0.20 + XWayland support**: updated XWayland cursor handling (`wlr_xwayland_set_cursor` with `wlr_buffer`) and proper X11 window border initialization (`ibw`/`obw`/`bw`)
+- **Multi-monitor overhaul**:
+  - **Independent canvas (pan & zoom) per monitor** with **shared workspaces (`Win + 1..9`)** synchronized across all displays
+  - **Hybrid window clipping**: windows clip cleanly at monitor boundaries during panning/zooming (like Niri), while windows intentionally stretched or drawn across 2+ screens (`span_mons`) render seamlessly across all monitors without clipping
+  - Direct monitor focus (`Win + Alt + 1..9`) and window send (`Win + Alt + Shift + 1..9`) sorted left-to-right, plus cursor warping for `sloppyfocus`
+  - Hotplug/rearrangement support (`wlr-randr` / `wdisplays` / `kanshi`) that shifts windows & zoom pan when output layout positions change
+- **Adaptive built-in status bar**:
+  - Status modules shown on all monitors (`barstatusallmons = 1`) with global workspace indicators
+  - Automatically expands bar width per monitor (up to monitor width) so modules never overlap on narrower 4:3 / 5:4 screens, and drops trailing modules gracefully if needed
+  - Live CPU sparkline graph and clickable theme toggle (`◐`) with per-monitor hitboxes
+- **Dynamic live theming (`SIGUSR1`)**:
+  - Reads palette from `~/.cache/lilith_colors` and live-updates bar colors, spawn region color, and **all open window borders** without restarting the session
+- **Canvas fullscreen & maximize modes**:
+  - `Win + F` — real fullscreen (`LyrFS` + black backdrop, pan/zoom locked, stays pinned to its monitor)
+  - `Win + Alt + F` — true fake fullscreen (sends `FULLSCREEN` state at current window size so Firefox/YouTube/mpv fill the window while staying on the canvas)
+  - `Win + Alt + Space` — toggle 95% working-area size centered on the monitor (respects the status bar)
+- **Stability & performance optimizations**:
+  - Fixed XDG popup use-after-free crash (`popup->events.destroy` + cleanup in `destroynotify`)
+  - Key-release suppression for compositor hotkeys (prevents `Win + Space` from leaking `Space` to Firefox/YouTube) and one-shot toggle repeat protection
+  - `wlr_scene_output_commit()`, subsurface zoom sync without redundant damage, throttled/commit-synced interactive resize, lower wallpaper RAM cap (`WP_MAXSIDE 2048`), and `-O2 -march=core2` build flags (fast on Ryzen and compatible down to Intel Pentium T4300 / GM45)
 
-## building
+## Building (Chimera Linux)
 
-arch/artix package names, adjust for your distro:
+Dependencies:
 
-```
-base-devel wlroots0.19 libinput libxkbcommon libdrm fcft pixman
-xorg-server-xwayland xcb-util-wm
+```sh
+doas apk add clang make pkgconf wayland-devel wayland-protocols wlroots-devel \
+  libinput-devel libxkbcommon-devel libdrm-devel fcft-devel pixman-devel \
+  xwayland libxcb-devel xcb-util-wm-devel
 ```
 
-then:
+Build and install:
 
-```
-git clone https://github.com/ohto121/lilith
-cd lilith
-make
-sudo make install    # binary ends up in /usr/local/bin
-lilith               # from a tty, not from inside another compositor
+```sh
+git clone https://github.com/Shnyagotron/lilith ~/src/lilith
+cd ~/src/lilith
+make clean && make && doas make install
 ```
 
-works from a tty; if you use a display manager that reads wayland-sessions it
-should be able to start lilith directly.
+On startup, `run()` automatically executes `~/.local/bin/lilith-autostart` (provided in [lilith-dotfiles](https://github.com/Shnyagotron/lilith-dotfiles)).
 
-## config
+## Configuration
 
-everything lives in `config/`. yes, all of it:
+All settings are compile-time in `config.h` and `config/`:
 
-- `config_appearance.h` — borders, gaps, wallpaper, the spawn region
-- `config_animation.h` — tag switch / open / close / zoom animations, inertia
-- `config_bar.h` — the status bar: position, modules, colours, font
-- `config_input.h` — keyboard layouts, touchpad, tablet
-- `config_keys.h` — commands and all the key/mouse bindings
+- `config/config_appearance.h` — borders, colors, wallpaper, spawn region
+- `config/config_animation.h` — tag/open/close/zoom/canvas animations, inertia
+- `config/config_bar.h` — status bar layout, modules, fonts, colors
+- `config/config_input.h` — keyboard layouts (`us`, `ua`), touchpad, tablet
+- `config/config_keys.h` — commands and key/mouse bindings
 
-every single option is commented, and colors are just `0xRRGGBBAA` hex so you
-don't need a converter. rebuild after editing (`make`), then restart.
+After editing any header, rebuild and reinstall:
 
-as an example, one wallpaper hack worth knowing: by default the compositor
-doesn't draw a wallpaper itself, it leaves it to whatever you run (swaybg or
-anything else). set `wallpaper_path` in `config_appearance.h` if you'd rather
-have an image that follows the canvas zoom.
+```sh
+cd ~/src/lilith && make clean && make && doas make install
+```
 
-## some keys (see config_keys.h for the full list)
+## Keybindings (Highlights)
 
-- win+q terminal, win+c close, win+f fullscreen, win+shift+q quit
-- win+r launcher, win+tab center a window and focus it
-- win+1..9 tags, win+arrows pan the canvas, win+home reset it
-- win+left-drag on a window moves it, win+right-drag resizes it, scroll zooms
-- win+w,a,s,d focus by direction, win+shift+arrows pan the canvas
-- win+b hides the bar, win+ctrl+b cycles which edge it's on
+| Shortcut | Action |
+| --- | --- |
+| `Win + T` / `RMB` on canvas | Terminal (`foot`) |
+| `Win + R` | Launcher (`wmenu-theme --run`) |
+| `Win + W` | Firefox |
+| `Win + V` | Clipboard history (`clip-pick`) |
+| `Win + Q` | Close focused window |
+| `Win + F` | Real fullscreen |
+| `Win + Alt + F` | Fake fullscreen (on canvas) |
+| `Win + Space` | Center & zoom to focused window |
+| `Win + Alt + Space` | Toggle 95% working-area size |
+| `Win + Tab` | Focus next window & center/zoom |
+| `Win + Z` | Zoom to fit windows on current monitor |
+| `Win + = / -` or `Win + Scroll` | Zoom in / out |
+| `LMB` drag on canvas / `Win + LMB` | Pan canvas |
+| `Win + Shift + LMB / RMB` | Move / resize window |
+| `Win + 1..9` | Switch shared workspace across all monitors |
+| `Win + Alt + 1..9` | Focus monitor N (left-to-right) |
+| `Win + Alt + Shift + 1..9` | Move window to monitor N |
+| `Win + , / .` | Focus left / right monitor |
+| `Win + Shift + W` | Wallpaper picker (`wallpick`) |
+| `Print` / `Win + Shift + S` | Screenshot (full / area) |
+| `Win + Shift + R` / `Win + Alt + R` | Screen recording (monitor / area) |
+| `Win + B` | Toggle bar |
+| `Win + Shift + Q` | Quit compositor |
 
-## credits
+## Credits
 
-lilith is mine (ohto121), built on top of dwl, sway and wlroots — the
-LICENSE* files list who did what in the parts that come from other projects.
-
-the rice (pywal colors, session scripts, the bar setup, screenshots) is
-maintained by [ceapeapea](https://github.com/ceapeapea), who is also the
-first collaborator — go check
-[his dotfiles](https://github.com/ceapeapea/lilith-dotfiles) if you want it
-preconfigured.
+Forked from [ohto121/lilith](https://github.com/ohto121/lilith), built on top of `dwl`, `sway`, and `wlroots` (see `LICENSE*` files).
