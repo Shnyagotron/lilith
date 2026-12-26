@@ -4,6 +4,12 @@ A minimalist, suckless-style **wlroots-0.20** Wayland compositor in pure C with 
 
 Companion dotfiles, scripts, and theming live in **[Shnyagotron/lilith-dotfiles](https://github.com/Shnyagotron/lilith-dotfiles)**.
 
+## Demo
+
+https://github.com/user-attachments/assets/999e2d7a-7f19-4a37-a370-3ce8359c8195
+
+https://github.com/user-attachments/assets/39a41869-16d1-4bae-afe5-3120bf3bc022
+
 ## What's New in This Fork
 
 - **wlroots-0.20 + XWayland support**: updated XWayland cursor handling (`wlr_xwayland_set_cursor` with `wlr_buffer`) and proper X11 window border initialization (`ibw`/`obw`/`bw`)
