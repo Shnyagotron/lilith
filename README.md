@@ -38,7 +38,7 @@ https://github.com/user-attachments/assets/ccb3d978-e488-4dce-bd14-9f4557ea9833
 ### Chimera Linux
 
 ```sh
-doas apk add clang make pkgconf wayland-devel wayland-protocols wlroots-devel \
+doas apk add clang gmake pkgconf wayland-devel wayland-protocols wlroots0.20-devel \
   libinput-devel libxkbcommon-devel libdrm-devel fcft-devel pixman-devel \
   xwayland libxcb-devel xcb-util-wm-devel
 ```
@@ -63,14 +63,18 @@ doas make install   # or: sudo make install
 
 ### Runtime / Rice Apps (used by default keybindings & scripts)
 
-- **Chimera Linux**:
+- **Chimera Linux** (`main` + `user` repo):
   ```sh
+  doas apk add chimera-repo-user && doas apk update
   doas apk add foot yazi wmenu swayimg mpv ffmpeg python \
     grim slurp wf-recorder wl-clipboard cliphist \
     mpd rmpc btop wireplumber brightnessctl \
     xdg-desktop-portal xdg-desktop-portal-wlr \
-    wlr-randr kanshi wdisplays firefox
+    wlr-randr kanshi wdisplays libva-utils \
+    fonts-nerd-symbols-only fonts-font-awesome-otf \
+    firefox
   ```
+  *(Optional / built from source on Chimera: `mpvpaper`, `xdg-desktop-portal-termfilechooser`, `tty-clock`; Telegram via Flatpak `org.telegram.desktop`.)*
 - **Arch-based** (official repos + AUR):
   ```sh
   sudo pacman -S --needed foot yazi wmenu swayimg mpv ffmpeg python \
