@@ -5761,6 +5761,8 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	if (c->isfullscreen) {
 		if (!buf->node.enabled)
 			wlr_scene_node_set_enabled(&buf->node, 1);
+		if (buf->node.x != 0 || buf->node.y != 0)
+			wlr_scene_node_set_position(&buf->node, 0, 0);
 		if (c->zoom_cropped)
 			wlr_scene_buffer_set_source_box(buf, NULL);
 		if (buf->dst_width != 0 || buf->dst_height != 0)
@@ -5772,6 +5774,8 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 	if (fabs(s - 1.0) < 1e-9) {
 		if (!buf->node.enabled)
 			wlr_scene_node_set_enabled(&buf->node, 1);
+		if (buf->node.x != 0 || buf->node.y != 0)
+			wlr_scene_node_set_position(&buf->node, 0, 0);
 		if (c->zoom_cropped)
 			wlr_scene_buffer_set_source_box(buf, NULL);
 		if (buf->dst_width != 0 || buf->dst_height != 0)
@@ -5805,8 +5809,8 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 		int inner_w = MAX(1, gw - 2 * _bw);
 		int inner_h = MAX(1, gh - 2 * _bw);
 		int is_main = (ss && ss->surface == client_surface(c));
-		int orig_sx = is_main ? (c->scene->node.x + _bw) : sx;
-		int orig_sy = is_main ? (c->scene->node.y + _bw) : sy;
+		int orig_sx = sx - buf->node.x;
+		int orig_sy = sy - buf->node.y;
 
 		if (is_main) {
 			tw = inner_w;
@@ -5860,11 +5864,11 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 					fbox.y = src_y + (double)(vy0 - orig_sy) * src_h / (double)th;
 					fbox.width  = (double)dw * src_w / (double)tw;
 					fbox.height = (double)dh * src_h / (double)th;
-					if (is_main) {
-						int nx = _bw + (vx0 - orig_sx);
-						int ny = _bw + (vy0 - orig_sy);
-						if (c->scene_surface->node.x != nx || c->scene_surface->node.y != ny)
-							wlr_scene_node_set_position(&c->scene_surface->node, nx, ny);
+					{
+						int nx = vx0 - orig_sx;
+						int ny = vy0 - orig_sy;
+						if (buf->node.x != nx || buf->node.y != ny)
+							wlr_scene_node_set_position(&buf->node, nx, ny);
 					}
 					if (fabs(buf->src_box.x - fbox.x) > 1e-3
 							|| fabs(buf->src_box.y - fbox.y) > 1e-3
@@ -5880,8 +5884,8 @@ zoom_scale_buffers(struct wlr_scene_buffer *buf, int sx, int sy, void *data)
 
 		if (!buf->node.enabled)
 			wlr_scene_node_set_enabled(&buf->node, 1);
-		if (is_main && (c->scene_surface->node.x != _bw || c->scene_surface->node.y != _bw))
-			wlr_scene_node_set_position(&c->scene_surface->node, _bw, _bw);
+		if (buf->node.x != 0 || buf->node.y != 0)
+			wlr_scene_node_set_position(&buf->node, 0, 0);
 		if (c->zoom_cropped)
 			wlr_scene_buffer_set_source_box(buf,
 					(surf && surf->current.viewport.has_src) ? &surf->current.viewport.src : NULL);
